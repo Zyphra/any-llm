@@ -53,9 +53,14 @@ def _convert_response(response: dict[str, Any]) -> ChatCompletion:
     )
 
 
-def _convert_streaming_chunk(chunk: dict[str, Any]) -> ChatCompletionChunk:
-    """Convert Watsonx streaming chunk to OpenAI ChatCompletionChunk format."""
-    chunk_id = f"chatcmpl-{uuid.uuid4()}"
+def _convert_streaming_chunk(chunk: dict[str, Any], *, chunk_id: str | None = None) -> ChatCompletionChunk:
+    """Convert Watsonx streaming chunk to OpenAI ChatCompletionChunk format.
+
+    ``chunk_id`` is the id of the whole stream: OpenAI clients group the chunks
+    of one completion by ``id``, so every chunk must reuse it. A direct
+    conversion without one keeps its own generated id.
+    """
+    chunk_id = chunk_id or f"chatcmpl-{uuid.uuid4()}"
     created = chunk.get("created", 0)
     model = chunk.get("model", "")
 
@@ -146,10 +151,13 @@ Please respond with a JSON object that matches the following schema:
 {json.dumps(schema, indent=2)}
 
 Return the JSON object only, no other text, do not wrap it in ```json or ```.
-
-{original_content}
 """
-        modified_messages[-1]["content"] = json_instruction
+        content: str | list[Any]
+        if isinstance(original_content, list):
+            content = [{"type": "text", "text": json_instruction}, *original_content]
+        else:
+            content = f"{json_instruction}\n{original_content}\n"
+        modified_messages[-1] = {**modified_messages[-1], "content": content}
     else:
         msg = "Last message is not a user message"
         raise ValueError(msg)

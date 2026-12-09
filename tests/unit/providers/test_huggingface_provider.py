@@ -7,10 +7,13 @@ import pytest
 from openai.types.chat.chat_completion_message_function_tool_call import (
     ChatCompletionMessageFunctionToolCall as OpenAIChatCompletionMessageFunctionToolCall,
 )
+from openai.types.model import Model as OpenAIModel
 
+from any_llm.exceptions import ProviderError
 from any_llm.providers.huggingface.huggingface import HuggingfaceProvider
 from any_llm.providers.huggingface.utils import _create_openai_chunk_from_huggingface_chunk
 from any_llm.types.completion import ChatCompletion, ChatCompletionChunk, CompletionParams
+from any_llm.types.model import Model
 
 
 @contextmanager
@@ -56,6 +59,62 @@ async def test_huggingface_with_max_tokens() -> None:
         await provider._acompletion(CompletionParams(model_id="model-id", messages=messages, max_tokens=100))
 
         mock_huggingface.assert_called_with(base_url=None, token=api_key)
+
+
+@pytest.mark.asyncio
+async def test_huggingface_reasoning_effort_travels_in_extra_body() -> None:
+    """The inference client has no `reasoning_effort` argument, so it goes through `extra_body`."""
+    with mock_huggingface_provider() as mock_huggingface:
+        provider = HuggingfaceProvider(api_key="test-api-key")
+        await provider._acompletion(
+            CompletionParams(
+                model_id="deepseek-ai/DeepSeek-V4.1-Flash",
+                messages=[{"role": "user", "content": "Hello"}],
+                reasoning_effort="high",
+            )
+        )
+
+    call_kwargs = mock_huggingface.return_value.chat_completion.call_args.kwargs
+    assert "reasoning_effort" not in call_kwargs
+    assert call_kwargs["extra_body"] == {"reasoning_effort": "high"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reasoning_effort", ["auto", "none"])
+async def test_huggingface_unspecified_reasoning_effort_is_dropped(reasoning_effort: str) -> None:
+    with mock_huggingface_provider() as mock_huggingface:
+        provider = HuggingfaceProvider(api_key="test-api-key")
+        await provider._acompletion(
+            CompletionParams(
+                model_id="deepseek-ai/DeepSeek-V4.1-Flash",
+                messages=[{"role": "user", "content": "Hello"}],
+                reasoning_effort=reasoning_effort,  # type: ignore[arg-type]
+            )
+        )
+
+    call_kwargs = mock_huggingface.return_value.chat_completion.call_args.kwargs
+    assert "reasoning_effort" not in call_kwargs
+    assert "extra_body" not in call_kwargs
+
+
+@pytest.mark.asyncio
+async def test_huggingface_reasoning_effort_merges_with_caller_extra_body() -> None:
+    with mock_huggingface_provider() as mock_huggingface:
+        provider = HuggingfaceProvider(api_key="test-api-key")
+        await provider._acompletion(
+            CompletionParams(
+                model_id="deepseek-ai/DeepSeek-V4.1-Flash",
+                messages=[{"role": "user", "content": "Hello"}],
+                reasoning_effort="medium",
+            ),
+            extra_body={"chat_template_kwargs": {"enable_thinking": True}},
+        )
+
+    call_kwargs = mock_huggingface.return_value.chat_completion.call_args.kwargs
+    assert call_kwargs["extra_body"] == {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "reasoning_effort": "medium",
+    }
 
 
 @pytest.mark.asyncio
@@ -203,7 +262,7 @@ def make_hf_chunk(
     role: str = "assistant",
     tool_calls: list[Any] | None = None,
     reasoning: dict[str, str] | None = None,
-    finish_reason: str = "stop",
+    finish_reason: str | None = "stop",
     usage: dict[str, int] | None = None,
 ) -> Mock:
     """Create a mock HuggingFace streaming chunk for testing."""
@@ -215,6 +274,7 @@ def make_hf_chunk(
         delta_mock.reasoning = reasoning
 
     choice_mock = Mock()
+    choice_mock.index = 0
     choice_mock.delta = delta_mock
     choice_mock.finish_reason = finish_reason
 
@@ -237,7 +297,7 @@ def make_hf_chunk(
 def make_tool_call_mock(
     tc_id: str | None = "call-123",
     index: int | None = 0,
-    name: str = "function",
+    name: str | None = "function",
     arguments: str = "{}",
     has_function: bool = True,
 ) -> Mock:
@@ -304,6 +364,24 @@ def test_create_openai_chunk_with_tool_calls_missing_function() -> None:
     assert tc.function.arguments == ""
 
 
+def test_create_openai_chunk_keeps_streamed_tool_call_id_on_first_delta_only() -> None:
+    """Argument deltas after a call's first delta carry no id, so clients joining deltas by id see one call."""
+    first = make_tool_call_mock(tc_id="call_01a1", index=0, name="get_weather", arguments="")
+    second = make_tool_call_mock(tc_id=None, index=0, name=None, arguments="{")
+    third = make_tool_call_mock(tc_id=None, index=0, name=None, arguments='"location":"Paris"}')
+
+    deltas = [
+        _create_openai_chunk_from_huggingface_chunk(make_hf_chunk(tool_calls=[tc], finish_reason=None))
+        .choices[0]
+        .delta.tool_calls[0]  # type: ignore[index]
+        for tc in (first, second, third)
+    ]
+
+    assert [delta.id for delta in deltas] == ["call_01a1", None, None]
+    assert [delta.type for delta in deltas] == ["function", None, None]
+    assert "".join(delta.function.arguments or "" for delta in deltas) == '{"location":"Paris"}'  # type: ignore[union-attr]
+
+
 def test_create_openai_chunk_with_reasoning_dict() -> None:
     """Test streaming chunk handles reasoning as dict format."""
     chunk = make_hf_chunk(content="Answer", reasoning={"content": "Thinking..."})
@@ -323,6 +401,126 @@ def test_create_openai_chunk_without_usage() -> None:
 
     assert result.usage is None
     assert result.choices[0].delta.content == "Hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexes", [[1], [1, 0], [0], []])
+async def test_stream_preserves_choice_indexes(indexes: list[int]) -> None:
+    from huggingface_hub.inference._generated.types.chat_completion import (
+        ChatCompletionStreamOutput,
+        ChatCompletionStreamOutputChoice,
+        ChatCompletionStreamOutputDelta,
+    )
+
+    async def stream() -> AsyncGenerator[ChatCompletionStreamOutput]:
+        yield ChatCompletionStreamOutput(
+            id="hf-chunk",
+            created=0,
+            model="test-model",
+            system_fingerprint="",
+            choices=[
+                ChatCompletionStreamOutputChoice(
+                    index=index,
+                    delta=ChatCompletionStreamOutputDelta(role="assistant", content=f"choice {index}"),
+                    finish_reason="stop",
+                )
+                for index in indexes
+            ],
+        )
+
+    with mock_huggingface_provider() as mock_huggingface:
+        mock_huggingface.return_value.chat_completion.return_value = stream()
+        provider = HuggingfaceProvider(api_key="test-api-key")
+        result = await provider.acompletion(
+            model="test-model", messages=[{"role": "user", "content": "Hello"}], stream=True, n=2
+        )
+        chunks = [chunk async for chunk in result]
+
+    assert [(choice.index, choice.delta.content) for chunk in chunks for choice in chunk.choices] == [
+        (index, f"choice {index}") for index in indexes
+    ]
+
+
+def _hf_stream_chunk(finish_reason: str | None, *, choices: bool = True) -> Any:
+    from huggingface_hub.inference._generated.types.chat_completion import (
+        ChatCompletionStreamOutput,
+        ChatCompletionStreamOutputChoice,
+        ChatCompletionStreamOutputDelta,
+    )
+
+    return ChatCompletionStreamOutput(
+        id="hf-chunk",
+        created=0,
+        model="test-model",
+        system_fingerprint="",
+        choices=[
+            ChatCompletionStreamOutputChoice(
+                index=0,
+                delta=ChatCompletionStreamOutputDelta(role="assistant", content="Hi"),
+                finish_reason=finish_reason,
+            )
+        ]
+        if choices
+        else [],
+    )
+
+
+async def _hf_completion_stream(chunks: list[Any]) -> AsyncGenerator[ChatCompletionChunk]:
+    async def stream() -> AsyncGenerator[Any]:
+        for chunk in chunks:
+            yield chunk
+
+    with mock_huggingface_provider() as mock_huggingface:
+        mock_huggingface.return_value.chat_completion.return_value = stream()
+        provider = HuggingfaceProvider(api_key="test-api-key")
+        result = await provider.acompletion(
+            model="test-model", messages=[{"role": "user", "content": "Hello"}], stream=True
+        )
+        async for chunk in result:
+            yield chunk
+
+
+@pytest.mark.asyncio
+async def test_stream_raises_when_it_ends_before_finish_reason() -> None:
+    stream = _hf_completion_stream([_hf_stream_chunk(None), _hf_stream_chunk(None)])
+
+    assert [(await anext(stream)).choices[0].delta.content for _ in range(2)] == ["Hi", "Hi"]
+    with pytest.raises(ProviderError, match=r"finish_reason for choice\(s\) \[0\]"):
+        await anext(stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [_hf_stream_chunk(None), _hf_stream_chunk("stop")],
+        [_hf_stream_chunk("stop"), _hf_stream_chunk(None)],
+        [_hf_stream_chunk("stop"), _hf_stream_chunk(None, choices=False)],
+        [],
+    ],
+    ids=["finished", "choice-repeated-after-finish", "trailing-usage-only", "empty"],
+)
+async def test_stream_ends_normally(chunks: list[Any]) -> None:
+    assert len([chunk async for chunk in _hf_completion_stream(chunks)]) == len(chunks)
+
+
+@pytest.mark.asyncio
+async def test_streamed_chunks_share_one_id() -> None:
+    """OpenAI clients group a stream by id, so every chunk must reuse the stream's id."""
+
+    first = [
+        chunk
+        async for chunk in _hf_completion_stream(
+            [_hf_stream_chunk(None), _hf_stream_chunk(None), _hf_stream_chunk("stop")]
+        )
+    ]
+    second = [chunk async for chunk in _hf_completion_stream([_hf_stream_chunk(None), _hf_stream_chunk("stop")])]
+
+    assert len(first) == 3
+    assert len({chunk.id for chunk in first}) == 1
+    assert first[0].id.startswith("chatcmpl-")
+    # Separate completions keep separate ids.
+    assert second[0].id != first[0].id
 
 
 def _make_openai_response(text: str):  # type: ignore[no-untyped-def]
@@ -491,3 +689,56 @@ async def test_huggingface_tool_call_with_null_arguments() -> None:
     tool_call = tool_calls[0]
     assert isinstance(tool_call, OpenAIChatCompletionMessageFunctionToolCall)
     assert tool_call.function.arguments == "{}"
+
+
+@pytest.mark.asyncio
+async def test_huggingface_list_models_reads_the_router_listing() -> None:
+    served = [Model(id="swiss-ai/Apertus-70B-Instruct-2509", created=0, object="model", owned_by="swiss-ai")]
+    with (
+        mock_huggingface_provider(),
+        patch("any_llm.providers.huggingface.huggingface.AsyncOpenAI") as mock_openai,
+        patch("any_llm.providers.huggingface.huggingface.HfApi") as mock_hf_api,
+    ):
+        router = mock_openai.return_value.__aenter__.return_value
+        router.models.list = AsyncMock(return_value=Mock(data=served))
+        provider = HuggingfaceProvider(api_key="test-api-key", timeout=10)
+
+        models = await provider._alist_models()
+
+    assert models == served
+    mock_openai.assert_any_call(base_url=HuggingfaceProvider.MODELS_ROUTER_URL, api_key="test-api-key", timeout=10)
+    mock_hf_api.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_huggingface_list_models_returns_any_llm_models_from_the_router() -> None:
+    served = [OpenAIModel(id="swiss-ai/Apertus-70B-Instruct-2509", created=0, object="model", owned_by="swiss-ai")]
+    with (
+        mock_huggingface_provider(),
+        patch("any_llm.providers.huggingface.huggingface.AsyncOpenAI") as mock_openai,
+    ):
+        router = mock_openai.return_value.__aenter__.return_value
+        router.models.list = AsyncMock(return_value=Mock(data=served))
+        provider = HuggingfaceProvider(api_key="test-api-key")
+
+        models = await provider._alist_models()
+
+    assert [type(model) for model in models] == [Model]
+    assert models[0].id == "swiss-ai/Apertus-70B-Instruct-2509"
+
+
+@pytest.mark.asyncio
+async def test_huggingface_list_models_with_hub_filters_searches_the_hub() -> None:
+    with (
+        mock_huggingface_provider(),
+        patch("any_llm.providers.huggingface.huggingface.HfApi") as mock_hf_api,
+    ):
+        mock_hf_api.return_value.list_models.return_value = [
+            Mock(id="swiss-ai/Apertus-v1.5-70B", created_at=None),
+        ]
+        provider = HuggingfaceProvider(api_key="test-api-key")
+
+        models = await provider._alist_models(search="Apertus")
+
+    mock_hf_api.return_value.list_models.assert_called_once_with(search="Apertus", inference="warm", limit=20)
+    assert [model.id for model in models] == ["swiss-ai/Apertus-v1.5-70B"]

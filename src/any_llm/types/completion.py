@@ -1,6 +1,8 @@
+from collections.abc import Sequence
 from typing import Any, Generic, Literal, TypeVar
 
 from openai.types import CreateEmbeddingResponse as OpenAICreateEmbeddingResponse
+from openai.types.chat import ChatCompletionContentPartParam
 from openai.types.chat.chat_completion import ChatCompletion as OpenAIChatCompletion
 from openai.types.chat.chat_completion import Choice as OpenAIChoice
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk as OpenAIChatCompletionChunk
@@ -23,7 +25,14 @@ from openai.types.completion_usage import CompletionUsage as OpenAICompletionUsa
 from openai.types.completion_usage import PromptTokensDetails as OpenAIPromptTokensDetails
 from openai.types.create_embedding_response import Usage as OpenAIUsage
 from openai.types.embedding import Embedding as OpenAIEmbedding
-from pydantic import BaseModel, ConfigDict, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 class CacheCreationTokenDetails(BaseModel):
@@ -41,14 +50,17 @@ def _dump_foreign_model(model_cls: type[BaseModel], value: Any) -> Any:
 
 
 class PromptTokensDetails(OpenAIPromptTokensDetails):
-    """OpenAI prompt token breakdown extended with the TTL split of cache writes.
+    """OpenAI prompt token breakdown extended with cache writes, their TTL split, and cached audio.
 
     As in OpenAI, ``cached_tokens`` and ``cache_write_tokens`` are subsets of ``prompt_tokens``.
+    ``cached_audio_tokens`` is the part of ``cached_tokens`` that is audio, so it is a subset of
+    ``audio_tokens`` too.
     """
 
     # Declared here because older openai-python releases do not define it on the parent model.
     cache_write_tokens: int | None = None
     cache_creation_token_details: CacheCreationTokenDetails | None = None
+    cached_audio_tokens: int | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -71,14 +83,37 @@ class CompletionTokensDetails(OpenAICompletionTokensDetails):
         return _dump_foreign_model(cls, value)
 
 
+class ServerToolUsage(BaseModel):
+    """Calls to tools the provider ran itself during the request, named as in Anthropic's usage."""
+
+    web_search_requests: int | None = None
+    """Web searches the provider ran, each one a query it sent to its search engine."""
+
+
 class CompletionUsage(OpenAICompletionUsage):
     prompt_tokens_details: PromptTokensDetails | None = None
     completion_tokens_details: CompletionTokensDetails | None = None
+    inference_geo: str | None = None
+    """The region the request ran in, as Anthropic reports it (such as ``us`` or ``global``)."""
+    server_tool_use: ServerToolUsage | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _accept_openai_model(cls, value: Any) -> Any:
         return _dump_foreign_model(cls, value)
+
+    # Unannotated on purpose: pydantic takes the serialization JSON schema from the return
+    # annotation, and only an unannotated wrap serializer keeps the model's own field schema.
+    @model_serializer(mode="wrap")
+    def _omit_unreported_extensions(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        """Keep the OpenAI usage shape for providers that report no region or server tool use."""
+        data = handler(self)
+        if isinstance(data, dict):
+            if self.inference_geo is None:
+                data.pop("inference_geo", None)
+            if self.server_tool_use is None:
+                data.pop("server_tool_use", None)
+        return data
 
 
 # See https://github.com/mozilla-ai/any-llm/issues/95:
@@ -238,6 +273,9 @@ class ChatCompletionChunk(OpenAIChatCompletionChunk):
 Function = OpenAIFunction
 CreateEmbeddingResponse = OpenAICreateEmbeddingResponse
 Embedding = OpenAIEmbedding
+EmbeddingInput = str | list[ChatCompletionContentPartParam]
+"""One embedding input: a string, or a list of chat content parts (text, image_url, input_audio, file) fused into one vector."""
+EmbeddingInputs = str | Sequence[EmbeddingInput]
 Usage = OpenAIUsage
 ChoiceDeltaToolCallFunction = OpenAIChoiceDeltaToolCallFunction
 

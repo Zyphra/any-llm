@@ -12,7 +12,7 @@ dependencies = [
   "pydantic>2,<3",
   "openai>=2.18.0,<4",
   "openresponses-types>=2.4.0,<3",
-  "anthropic>=0.124.0,<1",
+  "anthropic>=1.2.0,<3",
   "rich",
   "httpx",
   "typing_extensions>=4.5.0",
@@ -21,7 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 
 all = [
-  "any-llm-sdk[mistral,anthropic,huggingface,gemini,vertexai,vertexaianthropic,cohere,cerebras,fireworks,gmi,groq,bedrock,azure,azureanthropic,azureopenai,cascadia,watsonx,together,sambanova,ollama,moonshot,neosantara,nebius,xai,databricks,deepseek,inception,openai,otari,openrouter,portkey,qiniu,requesty,lmstudio,llama,voyage,perplexity,platform,llamafile,llamacpp,liner,sagemaker,github,zai,minimax,mzai,vllm,dashscope,deepinfra,atlascloud,telnyx,edenai,kenari,meta,typesafe]"
+  "any-llm-sdk[mistral,anthropic,huggingface,gemini,vertexai,vertexaianthropic,cohere,cerebras,fireworks,gmi,groq,bedrock,azure,azureanthropic,azureopenai,cascadia,watsonx,together,sambanova,ollama,moonshot,neosantara,nebius,xai,databricks,deepseek,inception,openai,otari,openrouter,portkey,qiniu,requesty,lmstudio,llama,voyage,perplexity,platform,llamafile,llamacpp,liner,sagemaker,github,zai,minimax,mzai,vllm,dashscope,deepinfra,atlascloud,telnyx,edenai,kenari,meta,typesafe,tinfoil,sarvam,verda]"
 ]
 
 platform = [
@@ -50,11 +50,11 @@ vertexai = [
 ]
 
 vertexaianthropic = [
-  "anthropic[vertex]>=0.119.0,<1",
+  "anthropic[vertex]>=1.2.0,<3",
 ]
 
 azureanthropic = [
-  "anthropic>=0.124.0,<1",
+  "anthropic>=1.2.0,<3",
 ]
 
 huggingface = [
@@ -74,7 +74,7 @@ fireworks = [
 ]
 
 groq = [
-  "groq"
+  "groq>=0.26.0"
 ]
 
 bedrock = [
@@ -90,7 +90,7 @@ watsonx = [
 ]
 
 together = [
-  "together>=2.0.0,<3",
+  "together>=3.0.0,<4",
 ]
 
 ollama = [
@@ -140,14 +140,21 @@ portkey = []
 qiniu = []
 requesty = []
 sambanova = []
+sarvam = [
+  "sarvamai>=0.1.46,<0.2",
+]
 minimax = []
 mzai = []
+verda = []
 vllm = []
 zai = []
 dashscope = []
 deepinfra = []
 edenai = []
 telnyx = []
+tinfoil = [
+  "tinfoil>=0.15.0,<0.16",
+]
 
 typesafe = [
   "typesafe-sdk>=0.7.3,<0.8",
@@ -221,6 +228,7 @@ ignore = [
   "PLR0913",
   "N999",
   "B024",
+  "CPY001",
 ]
 extend-select = ["ALL"]
 
@@ -279,8 +287,8 @@ docs = [
 
 
 lint = [
-  "pre-commit==4.6.2",
-  "pre-commit-uv==4.3.0",
+  "pre-commit==4.7.0",
+  "pre-commit-uv==4.4.3",
   "mypy",
   "types-aiofiles",
   "types-pyyaml",

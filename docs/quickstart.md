@@ -118,6 +118,8 @@ print(response.choices[0].message.content)
 
 Capability flags follow the OpenAI-compatible defaults. A capability the endpoint does not implement fails either locally with `NotImplementedError` (for flag-gated capabilities such as batch) or with the endpoint's own error for calls that any-llm forwards. Use this whenever you need an OpenAI-compatible endpoint that any-llm does not ship a dedicated provider for.
 
+A call carrying no `api_key` falls back to the `OPENAI_COMPATIBLE_API_KEY` environment variable, so a keyless local server still works where an operator has set one. A gateway that serves endpoints it did not choose, such as one hosting its tenants' servers, passes `allow_env_api_key=False`: the deployment's key is then never sent to an endpoint someone else named, and the call goes out with the `no-key-required` placeholder instead.
+
 ## Streaming
 
 For the [providers that support streaming](providers.md), you can enable it by passing `stream=True`:
@@ -134,6 +136,8 @@ for chunk in completion(
     print(chunk_content)
     output += chunk_content
 ```
+
+Ollama, Gemini (including native Gemini models on Vertex AI) and Cohere raise `ProviderError` if a stream closes before the provider's terminal signal (Ollama's `done`, a Gemini finish reason or prompt block, or Cohere's `message-end`). OpenAI-compatible providers, Azure, Bedrock, Cerebras, Groq, HuggingFace, Liner, Mistral, otari, Sarvam, Together and watsonx raise it when a choice has started but the stream closes before that choice's `finish_reason`; for those providers, a stream that sent no choices at all ends normally. In each case, chunks received before the error are still yielded. Anthropic raises it if the stream closes before `message_stop`, for both completion streams and its native `messages(stream=True)` iterator. Catch `ProviderError` around iteration, not just when opening the stream, and don't replay a partial turn as a completed message.
 
 ### Rebuilding the message from a stream
 
@@ -170,7 +174,7 @@ For [providers that support reasoning](providers.md), you can request thinking t
 from any_llm import completion
 
 response = completion(
-    model="claude-sonnet-4-5-20250929",
+    model="claude-sonnet-4-6",
     provider="anthropic",
     messages=[{"role": "user", "content": "How many r's are in strawberry?"}],
     reasoning_effort="high",
@@ -242,6 +246,31 @@ embedding_vector = result.data[0].embedding
 print(f"Embedding vector length: {len(embedding_vector)}")
 print(f"Tokens used: {result.usage.total_tokens}")
 ```
+
+### Images, audio and video
+
+Each element of `inputs` is either a string or a list of content parts (the same `text`, `image_url`, `input_audio` and `file` parts used in chat messages). Every element produces one vector, and `data[i].index` matches `inputs[i]`; the parts inside one element are fused into a single vector.
+
+```python
+from any_llm import embedding
+
+result = embedding(
+    model="gemini-embedding-2",
+    provider="gemini",
+    inputs=[
+        "a car running a red light at night",
+        [{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}],
+        [{"type": "file", "file": {"file_data": "data:video/mp4;base64,..."}}],
+        [
+            {"type": "text", "text": "front camera, rain"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+        ],
+    ],
+)
+print(len(result.data))  # 4: one vector per element of inputs
+```
+
+A provider advertises what it accepts through `embedding_image`, `embedding_audio` and `embedding_video` in its provider metadata (`SUPPORTS_EMBEDDING_IMAGE`, `SUPPORTS_EMBEDDING_AUDIO` and `SUPPORTS_EMBEDDING_VIDEO` on the class). Passing a modality the provider does not support raises `UnsupportedParameterError` before any request is sent. Today only the `gemini` provider supports non-text embedding inputs; whether a given model accepts a modality (for example `gemini-embedding-001` is text only) is checked by the provider's API.
 
 ## Moderation
 
@@ -333,6 +362,7 @@ its SDK's native setting:
 | OpenAI-compatible providers (`openai`, `azureopenai`, `deepseek`, `openrouter`, `meta`, registry gateways, `AnyLLM.create_openai_compatible()`, ...), `anthropic`, `azureanthropic`, `vertexaianthropic`, `groq`, `cerebras`, `together`, `cohere` | `max_retries` on the SDK client |
 | `gemini`, `vertexai` | `http_options.retry_options.attempts`, set to `max_retries + 1` (`vertexai` partner and Mistral models pass `max_retries` to their OpenAI SDK client) |
 | `voyage` | `max_retries` on the SDK client, set to `max_retries + 1` because the SDK counts the first request |
+| `sarvam` | `max_retries` in the `request_options` of each request, since the SDK client has no retry setting |
 
 The other providers (`azure`, `bedrock`, `huggingface`, `liner`, `lmstudio`, `mistral`,
 `ollama`, `otari`, `sagemaker`, `watsonx`, `xai`) raise `UnsupportedParameterError` for `max_retries`,
@@ -340,6 +370,16 @@ because their SDK has no single retry count to set. Configure retries for them t
 SDK's own options in `client_args`, for example `retry_config` for Mistral or a botocore
 `Config` for Bedrock. For `gemini` and `vertexai`, `retry_options` that you pass in
 `http_options` take precedence over `max_retries`.
+
+## Custom HTTP Clients
+
+An `http_client` passed in `client_args` (or as a keyword to `AnyLLM.create`) goes to the
+provider's SDK client unchanged, so it must be one that SDK accepts. The Anthropic SDK is built on
+[`httpx2`](https://github.com/pydantic/httpx2), so `anthropic`, `azureanthropic`,
+`vertexaianthropic`, and `deepseek` and `meta` (which also build an Anthropic client for their
+Messages API) need an `httpx2.AsyncClient`, such as `anthropic.DefaultAsyncHttpxClient(...)`. An
+`httpx.AsyncClient` is rejected with a `TypeError` when the provider is created. The OpenAI SDK
+3.x is built on `httpx2` too, so one `httpx2.AsyncClient` serves both SDKs.
 
 ## Exception Handling
 

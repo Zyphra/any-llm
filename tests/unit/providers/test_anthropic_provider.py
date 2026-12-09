@@ -1,15 +1,17 @@
+import asyncio
 import dataclasses
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast, get_args
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx2
 import pytest
-from anthropic import transform_schema
+from anthropic import APIStatusError, transform_schema
 from anthropic.lib.streaming import MessageStopEvent as StreamMessageStopEvent
 from anthropic.types import (
     CacheCreation,
@@ -30,8 +32,9 @@ from anthropic.types.model_info import ModelInfo
 from anthropic.types.raw_message_delta_event import Delta
 from anthropic.types.stop_reason import StopReason
 from pydantic import BaseModel
+from typing_extensions import override
 
-from any_llm.exceptions import InvalidRequestError, UnsupportedParameterError
+from any_llm.exceptions import InvalidRequestError, ProviderError, UnsupportedParameterError
 from any_llm.providers.anthropic.anthropic import AnthropicProvider
 from any_llm.providers.anthropic.utils import (
     DEFAULT_MAX_TOKENS,
@@ -56,7 +59,7 @@ def mock_anthropic_provider():  # type: ignore[no-untyped-def]
         patch("any_llm.providers.anthropic.anthropic.AsyncAnthropic") as mock_anthropic,
         patch("any_llm.providers.anthropic.base._convert_response"),
     ):
-        mock_client = Mock()
+        mock_client = MagicMock()
         mock_anthropic.return_value = mock_client
         mock_client.messages.create = AsyncMock()
         yield mock_anthropic
@@ -132,6 +135,64 @@ async def test_completion_with_multiple_system_messages() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("system_messages", "expected_system"),
+    [
+        (
+            [
+                {"role": "system", "content": "First part."},
+                {"role": "system", "content": [{"type": "text", "text": "Second part."}]},
+            ],
+            [{"type": "text", "text": "First part."}, {"type": "text", "text": "Second part."}],
+        ),
+        (
+            [
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "First part.", "cache_control": {"type": "ephemeral"}}],
+                },
+                {"role": "system", "content": "Second part."},
+            ],
+            [
+                {"type": "text", "text": "First part.", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "Second part."},
+            ],
+        ),
+        (
+            [{"role": "system", "content": [{"type": "text", "text": "Only part."}]}],
+            [{"type": "text", "text": "Only part."}],
+        ),
+        (
+            [
+                {"role": "system", "content": ""},
+                {"role": "developer", "content": [{"type": "text", "text": "Second part."}]},
+            ],
+            [{"type": "text", "text": "Second part."}],
+        ),
+    ],
+)
+def test_convert_messages_combines_system_messages_given_as_text_blocks(
+    system_messages: list[dict[str, Any]], expected_system: list[dict[str, Any]]
+) -> None:
+    system, converted = _convert_messages_for_anthropic([*system_messages, {"role": "user", "content": "Hello"}])
+
+    assert system == expected_system
+    assert converted == [{"role": "user", "content": "Hello"}]
+
+
+def test_convert_messages_sends_developer_messages_as_system() -> None:
+    system, converted = _convert_messages_for_anthropic(
+        [
+            {"role": "system", "content": "First part."},
+            {"role": "developer", "content": "Second part."},
+            {"role": "user", "content": "Hello"},
+        ]
+    )
+
+    assert system == "First part.\nSecond part."
+    assert converted == [{"role": "user", "content": "Hello"}]
+
+
 @pytest.mark.asyncio
 async def test_completion_with_kwargs() -> None:
     api_key = "test-api-key"
@@ -145,7 +206,7 @@ async def test_completion_with_kwargs() -> None:
         )
 
         mock_anthropic.return_value.messages.create.assert_called_once_with(
-            model=model, messages=messages, max_tokens=100, temperature=0.5
+            model=model, messages=messages, max_tokens=100, extra_body={"temperature": 0.5}
         )
 
 
@@ -1143,16 +1204,15 @@ async def test_stream_with_response_format_passes_output_config() -> None:
         "json_schema": {"name": "Foo", "schema": schema},
     }
 
-    async def empty_events() -> AsyncIterator[Any]:
-        if False:
-            yield None
+    async def stopped_events() -> AsyncIterator[Any]:
+        yield MessageStopEvent(type="message_stop")
 
     @asynccontextmanager
-    async def empty_stream() -> AsyncIterator[AsyncIterator[Any]]:
-        yield empty_events()
+    async def stopped_stream() -> AsyncIterator[AsyncIterator[Any]]:
+        yield stopped_events()
 
     with mock_anthropic_provider() as mock_anthropic:
-        mock_anthropic.return_value.messages.stream = Mock(return_value=empty_stream())
+        mock_anthropic.return_value.messages.stream = Mock(return_value=stopped_stream())
         provider = AnthropicProvider(api_key=api_key)
         stream = cast(
             "AsyncIterator[Any]",
@@ -1230,11 +1290,13 @@ def test_convert_response_includes_cache_tokens_in_usage() -> None:
     mock_response.content = [MagicMock(type="text", text="Hello!")]
     mock_response.created_at = datetime.now(UTC)
 
-    mock_response.usage.input_tokens = 3
-    mock_response.usage.output_tokens = 122
-    mock_response.usage.cache_read_input_tokens = 13332
-    mock_response.usage.cache_creation_input_tokens = 0
-    mock_response.usage.cache_creation = None
+    mock_response.usage = Usage(
+        input_tokens=3,
+        output_tokens=122,
+        cache_read_input_tokens=13332,
+        cache_creation_input_tokens=0,
+        cache_creation=None,
+    )
 
     result = _convert_response(mock_response)
 
@@ -1261,13 +1323,15 @@ def test_convert_response_includes_cache_creation_tokens() -> None:
     mock_response.content = [MagicMock(type="text", text="Hello!")]
     mock_response.created_at = datetime.now(UTC)
 
-    mock_response.usage.input_tokens = 3
-    mock_response.usage.output_tokens = 122
-    mock_response.usage.cache_read_input_tokens = 0
-    mock_response.usage.cache_creation_input_tokens = 13332
-    mock_response.usage.cache_creation = CacheCreation(
-        ephemeral_5m_input_tokens=12000,
-        ephemeral_1h_input_tokens=1332,
+    mock_response.usage = Usage(
+        input_tokens=3,
+        output_tokens=122,
+        cache_read_input_tokens=0,
+        cache_creation_input_tokens=13332,
+        cache_creation=CacheCreation(
+            ephemeral_5m_input_tokens=12000,
+            ephemeral_1h_input_tokens=1332,
+        ),
     )
 
     result = _convert_response(mock_response)
@@ -1298,11 +1362,13 @@ def test_convert_response_without_cache_tokens() -> None:
     mock_response.content = [MagicMock(type="text", text="Hello!")]
     mock_response.created_at = datetime.now(UTC)
 
-    mock_response.usage.input_tokens = 100
-    mock_response.usage.output_tokens = 50
-    mock_response.usage.cache_read_input_tokens = None
-    mock_response.usage.cache_creation_input_tokens = None
-    mock_response.usage.cache_creation = None
+    mock_response.usage = Usage(
+        input_tokens=100,
+        output_tokens=50,
+        cache_read_input_tokens=None,
+        cache_creation_input_tokens=None,
+        cache_creation=None,
+    )
 
     result = _convert_response(mock_response)
 
@@ -1321,11 +1387,13 @@ def test_convert_response_preserves_zero_cache_read_tokens() -> None:
     mock_response.stop_reason = "end_turn"
     mock_response.content = [MagicMock(type="text", text="Hello!")]
     mock_response.created_at = datetime.now(UTC)
-    mock_response.usage.input_tokens = 3
-    mock_response.usage.output_tokens = 1
-    mock_response.usage.cache_read_input_tokens = 0
-    mock_response.usage.cache_creation_input_tokens = None
-    mock_response.usage.cache_creation = None
+    mock_response.usage = Usage(
+        input_tokens=3,
+        output_tokens=1,
+        cache_read_input_tokens=0,
+        cache_creation_input_tokens=None,
+        cache_creation=None,
+    )
 
     result = _convert_response(mock_response)
 
@@ -1992,6 +2060,25 @@ def test_convert_messages_tool_call_turn_without_text_emits_only_tool_use(conten
     assert [block["type"] for block in converted[0]["content"]] == ["tool_use"]
 
 
+def test_convert_messages_tool_call_with_empty_arguments_sends_empty_input() -> None:
+    """A streamed call to a tool with no parameters accumulates arguments == "", which replays as input {}."""
+    from any_llm.providers.anthropic.utils import _convert_messages_for_anthropic
+
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "toolu_1", "type": "function", "function": {"name": "get_time", "arguments": ""}},
+            ],
+        },
+    ]
+
+    _, converted = _convert_messages_for_anthropic(messages)
+
+    assert converted[0]["content"] == [{"type": "tool_use", "id": "toolu_1", "name": "get_time", "input": {}}]
+
+
 def test_convert_messages_keeps_text_when_tool_calls_is_empty() -> None:
     """An assistant turn with text and an empty tool_calls list keeps its text instead of sending content: []."""
     from any_llm.providers.anthropic.utils import _convert_messages_for_anthropic
@@ -2253,6 +2340,36 @@ def test_convert_models_list_mixed_created_at() -> None:
     assert [m.created for m in result] == [int(created_at.timestamp()), 0]
 
 
+@pytest.mark.asyncio
+async def test_list_models_follows_every_page() -> None:
+    requests: list[httpx2.Request] = []
+
+    def model_info(model_id: str) -> dict[str, str]:
+        return {"id": model_id, "type": "model", "display_name": model_id, "created_at": "2026-01-01T00:00:00Z"}
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if "after_id" not in request.url.params:
+            page = {"data": [model_info("claude-a"), model_info("claude-b")], "has_more": True, "last_id": "claude-b"}
+        else:
+            page = {"data": [model_info("claude-c")], "has_more": False, "last_id": "claude-c"}
+        return httpx2.Response(200, json=page)
+
+    provider = AnthropicProvider(
+        api_key="test-key",
+        api_base="https://models.test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)),
+    )
+    try:
+        models = await provider.alist_models(limit=2)
+    finally:
+        await provider.client.close()
+
+    assert [m.id for m in models] == ["claude-a", "claude-b", "claude-c"]
+    assert [r.url.params.get("after_id") for r in requests] == [None, "claude-b"]
+    assert [r.url.params.get("limit") for r in requests] == ["2", "2"]
+
+
 def _anthropic_message(**extra: Any) -> Message:
     """Build a spec-shaped Messages response, plus any extra fields an endpoint might send."""
     return Message.model_validate(
@@ -2420,6 +2537,298 @@ async def test_stream_usage_reaches_openai_style_consumer() -> None:
     assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (13, 5, 18)
 
 
+_ANTHROPIC_STREAM_MESSAGE: dict[str, Any] = {
+    "id": "msg_01",
+    "type": "message",
+    "role": "assistant",
+    "content": [],
+    "model": "model-id",
+    "stop_reason": None,
+    "stop_sequence": None,
+    "usage": {"input_tokens": 10, "output_tokens": 1},
+}
+
+
+def _sse(*events: tuple[str, dict[str, Any]]) -> bytes:
+    return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
+
+
+def _text_stream_events(text: str) -> tuple[tuple[str, dict[str, Any]], ...]:
+    return (
+        ("message_start", {"type": "message_start", "message": _ANTHROPIC_STREAM_MESSAGE}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+        ),
+    )
+
+
+def _message_delta_event() -> tuple[str, dict[str, Any]]:
+    return (
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+    )
+
+
+def _message_stop_event() -> tuple[str, dict[str, Any]]:
+    return ("message_stop", {"type": "message_stop"})
+
+
+def _streaming_provider(body: bytes, *, stream: httpx2.AsyncByteStream | None = None) -> AnthropicProvider:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path.endswith("/messages")
+        headers = {"content-type": "text/event-stream"}
+        if stream is not None:
+            return httpx2.Response(200, headers=headers, stream=stream)
+        return httpx2.Response(200, headers=headers, content=body)
+
+    return AnthropicProvider(
+        api_key="test-key",
+        api_base="https://anthropic.test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)),
+    )
+
+
+def _chunk_text(chunks: list[Any]) -> str:
+    return "".join(choice.delta.content or "" for chunk in chunks for choice in chunk.choices)
+
+
+def _finish_reasons(chunks: list[Any]) -> list[str]:
+    return [choice.finish_reason for chunk in chunks for choice in chunk.choices if choice.finish_reason]
+
+
+async def _consume(stream: AsyncIterator[Any], chunks: list[Any]) -> None:
+    async for chunk in stream:
+        chunks.append(chunk)
+
+
+def _consume_sync(stream: Iterator[Any], chunks: list[Any]) -> None:
+    for chunk in stream:
+        chunks.append(chunk)
+
+
+class _ResettingByteStream(httpx2.AsyncByteStream):
+    """Yield one SSE payload, then fail the way a dropped connection does."""
+
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._payload
+        message = "connection reset"
+        raise RuntimeError(message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_text", [False, True])
+async def test_streaming_completion_raises_if_anthropic_never_sends_message_stop(include_text: bool) -> None:
+    """A stream that ends without message_stop is incomplete, including an empty body."""
+    body = _sse(*_text_stream_events("A traditional")) if include_text else b""
+    provider = _streaming_provider(body)
+    try:
+        stream = await provider.acompletion(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=True,
+            max_tokens=16,
+        )
+        assert isinstance(stream, AsyncIterator)
+        chunks: list[Any] = []
+        with pytest.raises(ProviderError, match="before Anthropic sent message_stop") as raised:
+            await _consume(stream, chunks)
+        assert raised.value.provider_name == "anthropic"
+        assert _chunk_text(chunks) == ("A traditional" if include_text else "")
+        assert _finish_reasons(chunks) == []
+    finally:
+        await provider.client.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_completion_raises_when_stop_reason_arrives_without_message_stop() -> None:
+    """message_delta's stop reason is not the terminal signal; message_stop is."""
+    body = _sse(
+        *_text_stream_events("A traditional"),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _message_delta_event(),
+    )
+    provider = _streaming_provider(body)
+    try:
+        stream = await provider.acompletion(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=True,
+            max_tokens=16,
+        )
+        assert isinstance(stream, AsyncIterator)
+        chunks: list[Any] = []
+        with pytest.raises(ProviderError, match="before Anthropic sent message_stop"):
+            await _consume(stream, chunks)
+        assert _chunk_text(chunks) == "A traditional"
+        assert _finish_reasons(chunks) == ["stop"]
+    finally:
+        await provider.client.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_completion_accepts_stream_that_sends_message_stop() -> None:
+    body = _sse(
+        *_text_stream_events("A traditional"),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _message_delta_event(),
+        _message_stop_event(),
+    )
+    provider = _streaming_provider(body)
+    try:
+        stream = await provider.acompletion(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=True,
+            max_tokens=16,
+        )
+        assert isinstance(stream, AsyncIterator)
+        chunks = [chunk async for chunk in stream]
+        assert _chunk_text(chunks) == "A traditional"
+        assert _finish_reasons(chunks) == ["stop"]
+        assert chunks[-1].usage is not None
+        assert chunks[-1].usage.completion_tokens == 2
+    finally:
+        await provider.client.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_completion_propagates_a_dropped_connection() -> None:
+    """A transport failure is not reported as a missing message_stop."""
+    provider = _streaming_provider(b"", stream=_ResettingByteStream(_sse(*_text_stream_events("A traditional"))))
+    try:
+        stream = await provider._acompletion(
+            CompletionParams(
+                model_id="model-id",
+                messages=[{"role": "user", "content": "Hello"}],
+                stream=True,
+                max_tokens=16,
+            )
+        )
+        assert isinstance(stream, AsyncIterator)
+        chunks: list[Any] = []
+        with pytest.raises(RuntimeError, match="connection reset"):
+            await _consume(stream, chunks)
+        assert _chunk_text(chunks) == "A traditional"
+    finally:
+        await provider.client.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_completion_stopped_by_the_caller_does_not_raise() -> None:
+    """Closing the stream after a partial read is the caller's choice, not a cut-off response."""
+    provider = _streaming_provider(_sse(*_text_stream_events("A traditional")))
+    try:
+        stream = await provider._acompletion(
+            CompletionParams(
+                model_id="model-id",
+                messages=[{"role": "user", "content": "Hello"}],
+                stream=True,
+                max_tokens=16,
+            )
+        )
+        assert isinstance(stream, AsyncGenerator)
+        seen = ""
+        async for chunk in stream:
+            seen += _chunk_text([chunk])
+            if seen:
+                break
+        await stream.aclose()
+        assert seen == "A traditional"
+    finally:
+        await provider.client.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_messages_raises_if_anthropic_never_sends_message_stop() -> None:
+    provider = _streaming_provider(_sse(*_text_stream_events("A traditional")))
+    try:
+        stream = await provider.amessages(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=16,
+            stream=True,
+        )
+        assert isinstance(stream, AsyncIterator)
+        events: list[Any] = []
+        with pytest.raises(ProviderError, match="Messages stream ended before Anthropic sent message_stop"):
+            await _consume(stream, events)
+        assert [event.type for event in events] == ["message_start", "content_block_start", "content_block_delta"]
+    finally:
+        await provider.client.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_messages_accepts_stream_that_sends_message_stop() -> None:
+    body = _sse(
+        *_text_stream_events("A traditional"),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _message_delta_event(),
+        _message_stop_event(),
+    )
+    provider = _streaming_provider(body)
+    try:
+        stream = await provider.amessages(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=16,
+            stream=True,
+        )
+        assert isinstance(stream, AsyncIterator)
+        events = [event async for event in stream]
+        assert events[-1].type == "message_stop"
+    finally:
+        await provider.client.close()
+
+
+def test_sync_streaming_completion_raises_if_anthropic_never_sends_message_stop() -> None:
+    provider = _streaming_provider(_sse(*_text_stream_events("A traditional")))
+    try:
+        stream = provider.completion(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=True,
+            max_tokens=16,
+        )
+        assert isinstance(stream, Iterator)
+        chunks: list[Any] = []
+        with pytest.raises(ProviderError, match="before Anthropic sent message_stop"):
+            _consume_sync(stream, chunks)
+        assert _chunk_text(chunks) == "A traditional"
+    finally:
+        asyncio.run(provider.client.close())
+
+
+def test_sync_streaming_messages_raises_if_anthropic_never_sends_message_stop() -> None:
+    provider = _streaming_provider(_sse(*_text_stream_events("A traditional")))
+    try:
+        stream = provider.messages(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=16,
+            stream=True,
+        )
+        assert isinstance(stream, Iterator)
+        events: list[Any] = []
+        with pytest.raises(ProviderError, match="Messages stream ended before Anthropic sent message_stop"):
+            _consume_sync(stream, events)
+        assert [event.type for event in events] == ["message_start", "content_block_start", "content_block_delta"]
+    finally:
+        asyncio.run(provider.client.close())
+
+
 @pytest.mark.asyncio
 async def test_default_n_is_not_sent_to_messages_create() -> None:
     with mock_anthropic_provider() as mock_anthropic:
@@ -2432,16 +2841,15 @@ async def test_default_n_is_not_sent_to_messages_create() -> None:
 
 @pytest.mark.asyncio
 async def test_default_n_is_not_sent_to_messages_stream() -> None:
-    async def empty_events() -> AsyncIterator[Any]:
-        if False:
-            yield None
+    async def stopped_events() -> AsyncIterator[Any]:
+        yield MessageStopEvent(type="message_stop")
 
     @asynccontextmanager
-    async def empty_stream() -> AsyncIterator[AsyncIterator[Any]]:
-        yield empty_events()
+    async def stopped_stream() -> AsyncIterator[AsyncIterator[Any]]:
+        yield stopped_events()
 
     with mock_anthropic_provider() as mock_anthropic:
-        mock_anthropic.return_value.messages.stream = Mock(return_value=empty_stream())
+        mock_anthropic.return_value.messages.stream = Mock(return_value=stopped_stream())
         provider = AnthropicProvider(api_key="test-api-key")
         stream = cast(
             "AsyncIterator[Any]",
@@ -2464,3 +2872,32 @@ async def test_n_greater_than_one_raises_before_calling_anthropic() -> None:
             await provider.acompletion(model="model-id", messages=[{"role": "user", "content": "Hello"}], n=2)
 
     mock_anthropic.return_value.messages.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_api_key_is_not_sent_to_the_host_a_redirect_names() -> None:
+    seen: dict[str, tuple[str | None, bool]] = {}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        leaked = any("secret" in value for value in request.headers.values())
+        seen[request.url.host] = (request.headers.get("x-api-key"), leaked)
+        if request.url.host == "api.example.com":
+            return httpx2.Response(307, headers={"location": "https://other.example.net/v1/messages"})
+        return httpx2.Response(400, json={})
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler), follow_redirects=True)
+    provider = AnthropicProvider(
+        api_key="secret", api_base="https://api.example.com", http_client=http_client, max_retries=0
+    )
+
+    with pytest.raises(APIStatusError):
+        await provider.client.messages.create(
+            model="model-id",
+            max_tokens=1,
+            messages=[{"role": "user", "content": "hi"}],
+            # Anthropic SDK 2.x sends the key as a bearer token, which httpx2 removes by itself.
+            # The explicit header makes every SDK version depend on the provider's hook.
+            extra_headers={"x-api-key": "secret"},
+        )
+
+    assert seen == {"api.example.com": ("secret", True), "other.example.net": (None, False)}

@@ -1,14 +1,17 @@
 import sys
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import BaseModel
 
-from any_llm.providers.watsonx.utils import _convert_streaming_chunk
+from any_llm.exceptions import ProviderError
+from any_llm.providers.watsonx.utils import _convert_streaming_chunk, _convert_structured_type_to_watsonx_json
 from any_llm.providers.watsonx.watsonx import WatsonxProvider
-from any_llm.types.completion import CompletionParams
+from any_llm.types.completion import ChatCompletionChunk, CompletionParams
 
 _SKIP_PYTHON_314 = pytest.mark.skipif(
     sys.version_info >= (3, 14),
@@ -136,6 +139,46 @@ async def test_watsonx_with_dataclass_response_format() -> None:
         assert "Generate a person" in modified_messages[0]["content"]
         assert "name" in modified_messages[0]["content"]
         assert "value" in modified_messages[0]["content"]
+
+
+@dataclass
+class _NameDataclass:
+    name: str
+
+
+class _NameModel(BaseModel):
+    name: str
+
+
+@_SKIP_PYTHON_314
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", [_NameDataclass, _NameModel])
+async def test_watsonx_response_format_keeps_content_parts(response_format: type) -> None:
+    image_part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    text_part = {"type": "text", "text": "Who is this?"}
+    original_message = {"role": "user", "content": [text_part, image_part]}
+    messages = [original_message]
+
+    with mock_watsonx_provider() as (mock_model_instance, _mock_convert_response, _mock_model_inference):
+        provider = WatsonxProvider(api_key="test-api-key")
+        await provider._acompletion(
+            CompletionParams(model_id="test-model", messages=messages, response_format=response_format)
+        )
+
+        content = mock_model_instance.achat.call_args[1]["messages"][0]["content"]
+        assert isinstance(content, list)
+        assert content[0]["type"] == "text"
+        assert "JSON object" in content[0]["text"]
+        assert "name" in content[0]["text"]
+        assert content[1:] == [text_part, image_part]
+        assert original_message["content"] == [text_part, image_part]
+
+
+def test_convert_structured_type_to_watsonx_json_requires_user_last_message() -> None:
+    messages = [{"role": "assistant", "content": "Hi"}]
+
+    with pytest.raises(ValueError, match="Last message is not a user message"):
+        _convert_structured_type_to_watsonx_json(_NameModel, messages)
 
 
 @_SKIP_PYTHON_314
@@ -342,3 +385,72 @@ def test_convert_streaming_chunk_empty_choices() -> None:
 def test_per_request_timeout_is_declared_unsupported() -> None:
     """watsonx forwards these kwargs as generation parameters, so the base class rejects a timeout."""
     assert WatsonxProvider.TIMEOUT_SUPPORT == "unsupported"
+
+
+def _watsonx_stream_chunk(finish_reason: str | None, *, choices: bool = True) -> dict[str, Any]:
+    choice = {"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": finish_reason}
+    return {"id": "chat-test", "created": 1, "model": "test-model", "choices": [choice] if choices else []}
+
+
+async def _watsonx_completion_stream(chunks: list[dict[str, Any]]) -> AsyncIterator[ChatCompletionChunk]:
+    async def stream() -> AsyncIterator[dict[str, Any]]:
+        for chunk in chunks:
+            yield chunk
+
+    with patch("any_llm.providers.watsonx.watsonx.ModelInference", create=True) as mock_model_inference:
+        mock_model_inference.return_value.achat_stream = AsyncMock(return_value=stream())
+        provider = WatsonxProvider(api_key="test-api-key")
+        result = await provider.acompletion(
+            model="test-model", messages=[{"role": "user", "content": "Hello"}], stream=True
+        )
+        async for chunk in result:
+            yield chunk
+
+
+@_SKIP_PYTHON_314
+@pytest.mark.asyncio
+async def test_stream_raises_when_it_ends_before_finish_reason() -> None:
+    stream = _watsonx_completion_stream([_watsonx_stream_chunk(None), _watsonx_stream_chunk(None)])
+
+    assert [(await anext(stream)).choices[0].delta.content for _ in range(2)] == ["Hi", "Hi"]
+    with pytest.raises(ProviderError, match=r"finish_reason for choice\(s\) \[0\]"):
+        await anext(stream)
+
+
+@_SKIP_PYTHON_314
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [_watsonx_stream_chunk(None), _watsonx_stream_chunk("stop")],
+        [_watsonx_stream_chunk("stop"), _watsonx_stream_chunk(None)],
+        [_watsonx_stream_chunk("stop"), _watsonx_stream_chunk(None, choices=False)],
+        [],
+    ],
+    ids=["finished", "choice-repeated-after-finish", "trailing-usage-only", "empty"],
+)
+async def test_stream_ends_normally(chunks: list[dict[str, Any]]) -> None:
+    assert len([chunk async for chunk in _watsonx_completion_stream(chunks)]) == len(chunks)
+
+
+@_SKIP_PYTHON_314
+@pytest.mark.asyncio
+async def test_streamed_chunks_share_one_id() -> None:
+    """OpenAI clients group a stream by id, so every chunk must reuse the stream's id."""
+
+    first = [
+        chunk
+        async for chunk in _watsonx_completion_stream(
+            [_watsonx_stream_chunk(None), _watsonx_stream_chunk(None), _watsonx_stream_chunk("stop")]
+        )
+    ]
+    second = [
+        chunk
+        async for chunk in _watsonx_completion_stream([_watsonx_stream_chunk(None), _watsonx_stream_chunk("stop")])
+    ]
+
+    assert len(first) == 3
+    assert len({chunk.id for chunk in first}) == 1
+    assert first[0].id.startswith("chatcmpl-")
+    # Separate completions keep separate ids.
+    assert second[0].id != first[0].id

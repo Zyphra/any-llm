@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from openai import AsyncStream
+from openai._models import construct_type
+from openai.types.chat.chat_completion_chunk import ChatCompletionChunk as OpenAIChatCompletionChunk
+from openai.types.model import Model as OpenAIModel
 from openai.types.responses import (
     ResponseCompactionItem,
     ResponseCompletedEvent,
@@ -852,6 +855,11 @@ class _TrackedStream(httpx.AsyncByteStream):
         if self.mode == "cancellation":
             self.waiting.set()
             await asyncio.Event().wait()
+        if self.api == "chat":
+            yield (
+                b'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-5.6",'
+                b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            )
         yield b"data: [DONE]\n\n"
 
     @override
@@ -902,10 +910,142 @@ async def test_stream_releases_transport(mode: str, api: str, provider_type: typ
             with pytest.raises(asyncio.CancelledError):
                 await task
         elif mode == "exhaustion":
-            assert [chunk async for chunk in stream] == []
+            remaining = [chunk async for chunk in stream]
+            assert len(remaining) == (1 if api == "chat" else 0)
         assert body.closed
     finally:
         await provider.client.close()
+
+
+def _chunk_stream(*chunks: tuple[int, str | None]) -> tuple[OpenAIChunkStream, AsyncMock]:
+    async def iterate() -> AsyncIterator[OpenAIChatCompletionChunk]:
+        for index, finish_reason in chunks:
+            yield OpenAIChatCompletionChunk.model_validate(
+                {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "gpt-5.6",
+                    "choices": [{"index": index, "delta": {"content": "Hi"}, "finish_reason": finish_reason}],
+                }
+            )
+
+    response = MagicMock(spec=AsyncStream)
+    response.__aiter__.side_effect = iterate
+    close = AsyncMock()
+    setattr(response, "aclose" if hasattr(response, "aclose") else "close", close)
+    return OpenAIChunkStream(response, BaseOpenAIProvider._convert_completion_chunk_response), close
+
+
+@pytest.mark.asyncio
+async def test_chunk_stream_raises_when_stream_ends_before_finish_reason() -> None:
+    stream, close = _chunk_stream((0, None), (0, None))
+    assert len([await anext(stream), await anext(stream)]) == 2
+    with pytest.raises(ProviderError, match=r"finish_reason for choice\(s\) \[0\]"):
+        await anext(stream)
+    close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chunk_stream_accepts_stream_with_finish_reason() -> None:
+    stream, _ = _chunk_stream((0, None), (0, "stop"))
+    assert len([chunk async for chunk in stream]) == 2
+
+
+@pytest.mark.asyncio
+async def test_chunk_stream_requires_finish_reason_for_every_choice() -> None:
+    stream, _ = _chunk_stream((0, None), (1, None), (0, "stop"))
+    with pytest.raises(ProviderError, match=r"\[1\]"):
+        [chunk async for chunk in stream]
+
+
+@pytest.mark.asyncio
+async def test_chunk_stream_raises_the_error_a_flat_error_chunk_carries() -> None:
+    """A vLLM-style ``{"object": "error"}`` payload passes the OpenAI SDK's own error check."""
+
+    async def iterate() -> AsyncIterator[Any]:
+        yield construct_type(
+            type_=OpenAIChatCompletionChunk,
+            value={"object": "error", "message": "KV cache exhausted", "type": "InternalServerError", "code": 500},
+        )
+
+    response = MagicMock(spec=AsyncStream)
+    response.__aiter__.side_effect = iterate
+    close = AsyncMock()
+    setattr(response, "aclose" if hasattr(response, "aclose") else "close", close)
+    stream = OpenAIChunkStream(response, BaseOpenAIProvider._convert_completion_chunk_response)
+
+    with pytest.raises(ProviderError, match="KV cache exhausted") as raised:
+        await anext(stream)
+
+    assert raised.value.status_code == 500
+    close.assert_awaited_once()
+
+
+def _sse(*chunks: dict[str, Any]) -> bytes:
+    events = [
+        "data: "
+        + json.dumps({"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": "m", **chunk})
+        for chunk in chunks
+    ]
+    return ("\n\n".join([*events, "data: [DONE]"]) + "\n\n").encode()
+
+
+_CONTENT = {"choices": [{"index": 0, "delta": {"content": "1, 2, 3."}, "finish_reason": None}]}
+_STOP = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+_USAGE = {"usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}}
+
+
+async def _stream_body(body: bytes) -> list[ChatCompletionChunk]:
+    provider = OpenaiProvider(
+        api_key="key",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            )
+        ),
+    )
+    try:
+        stream = await provider.acompletion(model="m", messages=[{"role": "user", "content": "Hi"}], stream=True)
+        assert isinstance(stream, AsyncIterator)
+        return [chunk async for chunk in stream]
+    finally:
+        await provider.client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(_sse(_CONTENT, _STOP, {"choices": [], **_USAGE}), id="usage-with-no-choices"),
+        pytest.param(
+            _sse({"choices": [{**_CONTENT["choices"][0], "finish_reason": "stop"}]}, {"choices": [], **_USAGE}),
+            id="finish-on-last-content-chunk",
+        ),
+        pytest.param(
+            _sse(_CONTENT, _STOP, {"choices": [{"index": 0, "delta": {}, "finish_reason": None}], **_USAGE}),
+            id="usage-repeating-the-finished-choice",
+        ),
+    ],
+)
+async def test_stream_accepts_each_usage_chunk_shape(body: bytes) -> None:
+    chunks = await _stream_body(body)
+    assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "1, 2, 3."
+    assert chunks[-1].usage is not None
+    assert chunks[-1].usage.total_tokens == 8
+
+
+@pytest.mark.asyncio
+async def test_stream_raises_when_only_usage_follows_unfinished_content() -> None:
+    body = _sse(_CONTENT, {"choices": [{"index": 0, "delta": {}, "finish_reason": None}], **_USAGE})
+    with pytest.raises(ProviderError, match=r"finish_reason for choice\(s\) \[0\]"):
+        await _stream_body(body)
+
+
+@pytest.mark.asyncio
+async def test_chunk_stream_allows_empty_stream() -> None:
+    stream, _ = _chunk_stream()
+    assert [chunk async for chunk in stream] == []
 
 
 @pytest.mark.asyncio
@@ -1402,8 +1542,26 @@ def test_messages_params_to_responses_params_documents() -> None:
     parts = converted.input[1]["content"]
     assert parts == [
         {"type": "input_file", "file_url": "https://example.com/a.pdf"},
-        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="},
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "document.pdf"},
     ]
+
+
+def test_messages_params_to_responses_params_inline_file_without_filename() -> None:
+    params = MessagesParams(
+        model="gpt-4o",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "base64", "media_type": "text/csv", "data": "YSxi"}}
+                ],
+            }
+        ],
+        max_tokens=1024,
+    )
+    converted = messages_params_to_responses_params(params)
+    assert isinstance(converted.input, list)
+    assert converted.input[0]["content"] == [{"type": "input_file", "file_data": "data:text/csv;base64,YSxi"}]
 
 
 def test_response_to_message_response_separates_summary_parts() -> None:
@@ -1618,7 +1776,7 @@ def test_messages_params_to_responses_params_maps_request_fields() -> None:
             "content": [
                 {"type": "input_text", "text": "And this?"},
                 {"type": "input_image", "image_url": "https://example.com/a.png", "detail": "auto"},
-                {"type": "document", "source": {"type": "url", "url": "https://example.com/a.pdf"}},
+                {"type": "input_file", "file_url": "https://example.com/a.pdf"},
             ],
         },
     ]
@@ -1871,3 +2029,64 @@ async def test_transcription_wraps_text_formats_in_a_transcription(
     assert isinstance(result, Transcription)
     assert result.text == "hello there\n"
     assert f'name="response_format"\r\n\r\n{response_format}\r\n'.encode() in requests[0].content
+
+
+@patch("any_llm.providers.openai.base.AsyncOpenAI")
+def test_list_models_fills_fields_a_gateway_omits(mock_openai_class: MagicMock) -> None:
+    class ListModelsProvider(BaseOpenAIProvider):
+        SUPPORTS_LIST_MODELS = True
+        PROVIDER_NAME = "ListModelsProvider"
+        ENV_API_KEY_NAME = "TEST_API_KEY"
+        PROVIDER_DOCUMENTATION_URL = "https://example.com"
+
+    # The SDK builds its objects without validating, as it does for TokenHub's
+    # listing, which has no owned_by.
+    listed = OpenAIModel.model_construct(
+        id="glm-5.3", object="model", name="GLM-5.3", created=1786665600, context_length=1024000
+    )
+    mock_client = AsyncMock()
+    mock_client.models.list.return_value.data = [listed]
+    mock_openai_class.return_value = mock_client
+
+    [model] = ListModelsProvider(api_key="test-key").list_models()
+
+    assert model.id == "glm-5.3"
+    assert model.owned_by == "unknown"
+    assert model.created == 1786665600
+    assert model.context_window == 1024000
+
+
+def test_convert_list_models_response_fills_every_omitted_field() -> None:
+    [model] = BaseOpenAIProvider._convert_list_models_response([{"id": "bare-model"}])
+
+    assert model.object == "model"
+    assert model.owned_by == "unknown"
+    assert model.created == 0
+
+
+def test_convert_list_models_response_keeps_stated_fields() -> None:
+    [model] = BaseOpenAIProvider._convert_list_models_response(
+        [{"id": "gpt-4", "object": "model", "created": 1687882411, "owned_by": "openai"}]
+    )
+
+    assert model.owned_by == "openai"
+    assert model.created == 1687882411
+
+
+@pytest.mark.asyncio
+async def test_amessages_tools_and_thinking_rejects_safeguards() -> None:
+    """The Responses bridge cannot carry safeguards, so it refuses rather than dropping them."""
+    with patch.object(OpenaiProvider, "_init_client"):
+        provider = OpenaiProvider(api_key="test-key")
+        mock_aresponses = AsyncMock()
+        with patch.object(OpenaiProvider, "_aresponses", mock_aresponses):
+            with pytest.raises(NotImplementedError, match="safeguards"):
+                await provider.amessages(
+                    model="gpt-5.6",
+                    max_tokens=128,
+                    thinking={"type": "enabled", "budget_tokens": 2048},
+                    tools=[_WEATHER_TOOL],
+                    messages=[{"role": "user", "content": "What's the weather in Paris?"}],
+                    safeguards=[{"type": "dangerous_tool_use"}],
+                )
+        mock_aresponses.assert_not_awaited()

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from typing_extensions import override
 
 from any_llm.types.files import AsyncFileDownload, FileDeleted, FileInput, FileMetadata, FileOperation, FilePage
+from any_llm.utils.redirects import strip_headers_on_redirect
 
 from .base import BaseAnthropicProvider
 from .files import convert_metadata, list_files, reject_unsupported, request_options, upload_file, validate_file_id
@@ -35,6 +36,7 @@ class AnthropicProvider(BaseAnthropicProvider):
     PROVIDER_DOCUMENTATION_URL = "https://docs.anthropic.com/en/home"
 
     SUPPORTS_LIST_MODELS = True
+    SUPPORTS_MESSAGES_INFERENCE_GEO = True
 
     MISSING_PACKAGES_ERROR = MISSING_PACKAGES_ERROR
 
@@ -51,11 +53,14 @@ class AnthropicProvider(BaseAnthropicProvider):
             base_url=api_base,
             **kwargs,
         )
+        # The SDK has no public accessor for its HTTP client, and replacing the client would lose
+        # the SDK's own connection defaults and cleanup.
+        strip_headers_on_redirect(self.client._client, "x-api-key")
 
     @override
     async def _alist_models(self, **kwargs: Any) -> Sequence[Model]:
-        models_list = await self.client.models.list(**kwargs)
-        return self._convert_list_models_response(models_list.data)
+        models = [model async for model in self.client.models.list(**kwargs)]
+        return self._convert_list_models_response(models)
 
     @override
     async def _aupload_file(

@@ -9,7 +9,7 @@ import re
 import time
 import warnings
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeVar, cast, overload
 
 import httpx
 from openresponses_types import ResponseResource
@@ -59,7 +59,14 @@ from any_llm.types.responses import (
     ResponseStreamEvent,
 )
 from any_llm.types.video import VideoGenerationParams, VideoJob, VideoOutput
-from any_llm.utils.aio import aclose_quietly, async_coro_to_sync_iter, async_iter_to_sync_iter, run_async_in_sync
+from any_llm.utils.aio import (
+    aclose_quietly,
+    aclose_sdk_client,
+    async_coro_to_sync_iter,
+    async_iter_to_sync_iter,
+    run_async_in_sync,
+)
+from any_llm.utils.embedding import check_embedding_inputs
 from any_llm.utils.exception_handler import handle_exceptions, provider_exception_handler
 from any_llm.utils.structured_output import (
     build_parsed_message,
@@ -84,9 +91,10 @@ _DEEPSEEK_V4_EFFORTS: dict[str, ReasoningEffort] = {"minimal": "low", "medium": 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Sequence
+    from types import TracebackType
 
     from any_llm.types.batch import Batch, BatchResult
-    from any_llm.types.completion import ChatCompletionChunk, CreateEmbeddingResponse
+    from any_llm.types.completion import ChatCompletionChunk, CreateEmbeddingResponse, EmbeddingInputs
     from any_llm.types.decide import DecideResponse, JSONContent
     from any_llm.types.model import Model
     from any_llm.types.moderation import ModerationResponse
@@ -127,6 +135,15 @@ class AnyLLM(FilesMixin, ABC):
 
     SUPPORTS_EMBEDDING: bool
     """OpenAI Embedding API"""
+
+    SUPPORTS_EMBEDDING_IMAGE: bool = False
+    """Image content parts in embedding inputs"""
+
+    SUPPORTS_EMBEDDING_AUDIO: bool = False
+    """Audio content parts in embedding inputs"""
+
+    SUPPORTS_EMBEDDING_VIDEO: bool = False
+    """Video content parts (``file`` parts with a video MIME type) in embedding inputs"""
 
     SUPPORTS_MODERATION: bool = False
     """OpenAI-compatible moderation API."""
@@ -177,6 +194,9 @@ class AnyLLM(FilesMixin, ABC):
     SUPPORTS_MESSAGES_STRUCTURED_OUTPUT_STREAMING: bool = False
     """Whether a Messages `output_format` type can be streamed by this provider."""
 
+    SUPPORTS_MESSAGES_INFERENCE_GEO: bool = False
+    """Whether the Messages API accepts Anthropic's `inference_geo`; other providers reject it."""
+
     SUPPORTS_COMPLETION_N: bool = False
     """Whether the provider can return more than one choice per request (OpenAI's ``n``).
 
@@ -184,6 +204,12 @@ class AnyLLM(FilesMixin, ABC):
     other value reaches only a provider that sets this flag, and is rejected elsewhere rather
     than silently answered with a single choice.
     """
+
+    SUPPORTS_COMPLETION_RESPONSE_FORMAT: bool = True
+    """Whether a chat completion may carry ``response_format``; a provider that clears it rejects one.
+
+    A provider that takes it for only some of its models answers per model in
+    `supports_completion_response_format`."""
 
     PROMPT_CACHE_KEY_SUPPORT: Literal["unsupported", "supported", "passthrough"] = "unsupported"
     """Whether prompt_cache_key is supported, forwarded to a router, or rejected."""
@@ -341,7 +367,15 @@ class AnyLLM(FilesMixin, ABC):
         )
 
     @classmethod
-    def create_openai_compatible(cls, name: str, api_base: str, api_key: str | None = None, **kwargs: Any) -> AnyLLM:
+    def create_openai_compatible(
+        cls,
+        name: str,
+        api_base: str,
+        api_key: str | None = None,
+        *,
+        allow_env_api_key: bool = True,
+        **kwargs: Any,
+    ) -> AnyLLM:
         """Create a provider for an arbitrary OpenAI-compatible endpoint.
 
         This is the supported way to use any-llm with a gateway that does not have a
@@ -353,6 +387,10 @@ class AnyLLM(FilesMixin, ABC):
             name: Identifier for the endpoint (e.g. ``"mygateway"``). Reported as the provider name.
             api_base: Base URL of the OpenAI-compatible endpoint (e.g. ``"https://mygateway.example/v1"``).
             api_key: API key, if the endpoint requires one. Optional for keyless local servers.
+            allow_env_api_key: Whether a call carrying no ``api_key`` may fall back to the
+                ``OPENAI_COMPATIBLE_API_KEY`` environment variable. Set ``False`` when the
+                endpoint is not the caller's own choice, so that the deployment's key is
+                never sent to it.
             **kwargs: Additional provider arguments. ``unified_exceptions`` is consumed by the
                 provider; everything else is forwarded to the underlying OpenAI client.
 
@@ -360,7 +398,7 @@ class AnyLLM(FilesMixin, ABC):
             A provider instance bound to the given endpoint.
 
         """
-        from any_llm.providers.openai.custom import OpenAICompatibleProvider
+        from any_llm.providers.openai.custom import OpenAICompatibleProvider, _NoEnvApiKeyProvider
 
         if not name.strip():
             msg = "name must be a non-empty identifier for the endpoint."
@@ -371,7 +409,11 @@ class AnyLLM(FilesMixin, ABC):
         # reads cls.PROVIDER_NAME. The class __name__ stays stable for metadata.class_name.
         provider_cls = cast(
             "type[OpenAICompatibleProvider]",
-            type("OpenAICompatibleProvider", (OpenAICompatibleProvider,), {"PROVIDER_NAME": name}),
+            type(
+                "OpenAICompatibleProvider",
+                (OpenAICompatibleProvider if allow_env_api_key else _NoEnvApiKeyProvider,),
+                {"PROVIDER_NAME": name},
+            ),
         )
         return provider_cls(api_base=api_base, api_key=api_key, **kwargs)
 
@@ -565,31 +607,26 @@ class AnyLLM(FilesMixin, ABC):
         return cls.resolve_provider_key(provider), model_name
 
     @staticmethod
-    @abstractmethod
     def _convert_completion_params(params: CompletionParams, **kwargs: Any) -> dict[str, Any]:
         msg = "Subclasses must implement this method"
         raise NotImplementedError(msg)
 
     @staticmethod
-    @abstractmethod
     def _convert_completion_response(response: Any) -> ChatCompletion:
         msg = "Subclasses must implement this method"
         raise NotImplementedError(msg)
 
     @staticmethod
-    @abstractmethod
     def _convert_completion_chunk_response(response: Any, **kwargs: Any) -> ChatCompletionChunk:
         msg = "Subclasses must implement this method"
         raise NotImplementedError(msg)
 
     @staticmethod
-    @abstractmethod
     def _convert_embedding_params(params: Any, **kwargs: Any) -> dict[str, Any]:
         msg = "Subclasses must implement this method"
         raise NotImplementedError(msg)
 
     @staticmethod
-    @abstractmethod
     def _convert_embedding_response(response: Any) -> CreateEmbeddingResponse:
         msg = "Subclasses must implement this method"
         raise NotImplementedError(msg)
@@ -641,6 +678,9 @@ class AnyLLM(FilesMixin, ABC):
             image=cls.SUPPORTS_COMPLETION_IMAGE,
             pdf=cls.SUPPORTS_COMPLETION_PDF,
             embedding=cls.SUPPORTS_EMBEDDING,
+            embedding_image=cls.SUPPORTS_EMBEDDING_IMAGE,
+            embedding_audio=cls.SUPPORTS_EMBEDDING_AUDIO,
+            embedding_video=cls.SUPPORTS_EMBEDDING_VIDEO,
             moderation=cls.SUPPORTS_MODERATION,
             responses=cls.SUPPORTS_RESPONSES,
             list_models=cls.SUPPORTS_LIST_MODELS,
@@ -672,10 +712,70 @@ class AnyLLM(FilesMixin, ABC):
         """
         return cls.SUPPORTS_MESSAGES_NATIVE
 
+    @classmethod
+    def supports_completion_response_format(cls, model: str) -> bool:
+        """Whether a chat completion for `model` may carry ``response_format``.
+
+        When this is False, a request with one raises `UnsupportedParameterError` before it
+        reaches the provider, so a caller can leave the parameter out instead.
+
+        Args:
+            model: The provider's own model id, without a ``provider:`` prefix.
+
+        """
+        return cls.SUPPORTS_COMPLETION_RESPONSE_FORMAT
+
     @abstractmethod
     def _init_client(self, api_key: str | None = None, api_base: str | None = None, **kwargs: Any) -> None:
         msg = "Subclasses must implement this method"
         raise NotImplementedError(msg)
+
+    def _owned_clients(self) -> list[object]:
+        """Return the SDK clients (or nested providers) this provider created and must close.
+
+        Most providers keep a single SDK client in ``self.client``. Providers that hold more, or
+        that wrap a client the caller passed in, override this.
+        """
+        # ``client`` is set by each provider's _init_client and is not declared on the base class.
+        client = vars(self).get("client")
+        return [] if client is None else [client]
+
+    async def aclose(self) -> None:
+        """Close the SDK clients this provider holds, on the running event loop.
+
+        SDK clients own connection pools bound to the event loop they were first used on. Call
+        this (or use the provider as an ``async with`` block) before that loop ends; otherwise the
+        clients are closed later by the garbage collector, on whatever loop is running then, which
+        fails with ``RuntimeError: Event loop is closed``. Every client is closed even if one of
+        them fails, and the first failure is raised afterwards. Do not send requests through the
+        provider once it is closed; create a new one instead.
+        """
+        first_error: Exception | None = None
+        seen: set[int] = set()
+        for client in self._owned_clients():
+            if id(client) in seen:
+                continue
+            seen.add(id(client))
+            try:
+                if isinstance(client, AnyLLM):
+                    await client.aclose()
+                else:
+                    await aclose_sdk_client(client)
+            except Exception as exc:
+                first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.aclose()
 
     # Overloads let type checkers narrow the return type based on response_format and stream.
     # The implementation only declares these discriminating params; everything else
@@ -1018,9 +1118,11 @@ class AnyLLM(FilesMixin, ABC):
         allow_running_loop: bool | None = None,
         prompt_cache_key: str | None = None,
         service_tier: str | None = None,
+        safeguards: list[dict[str, Any]] | None = None,
         context_management: dict[str, Any] | None = None,
         betas: list[str] | None = None,
         container: str | dict[str, Any] | None = None,
+        inference_geo: str | None = None,
         timeout: float | None = None,
         **kwargs: Any,
     ) -> MessageResponse | ParsedMessage[Any] | ParsedBetaMessage[Any] | Iterator[MessageStreamEvent]:
@@ -1045,9 +1147,11 @@ class AnyLLM(FilesMixin, ABC):
                     self.amessages(
                         prompt_cache_key=prompt_cache_key,
                         service_tier=service_tier,
+                        safeguards=safeguards,
                         context_management=context_management,
                         betas=betas,
                         container=container,
+                        inference_geo=inference_geo,
                         timeout=timeout,
                         **kwargs,
                     ),
@@ -1059,9 +1163,11 @@ class AnyLLM(FilesMixin, ABC):
             self.amessages(
                 prompt_cache_key=prompt_cache_key,
                 service_tier=service_tier,
+                safeguards=safeguards,
                 context_management=context_management,
                 betas=betas,
                 container=container,
+                inference_geo=inference_geo,
                 timeout=timeout,
                 **kwargs,
             ),
@@ -1091,9 +1197,11 @@ class AnyLLM(FilesMixin, ABC):
         cache_control: dict[str, Any] | None = None,
         prompt_cache_key: str | None = None,
         service_tier: str | None = None,
+        safeguards: list[dict[str, Any]] | None = None,
         context_management: dict[str, Any] | None = None,
         betas: list[str] | None = None,
         container: str | dict[str, Any] | None = None,
+        inference_geo: str | None = None,
         output_format: type | dict[str, Any] | None = None,
         timeout: float | None = None,  # noqa: ASYNC109  # forwarded to the provider SDK, which owns the timeout
         **kwargs: Any,
@@ -1120,6 +1228,10 @@ class AnyLLM(FilesMixin, ABC):
             cache_control: Cache control configuration for prompt caching.
             prompt_cache_key: A key to use when reading from or writing to a provider's prompt cache.
             service_tier: The service tier to use for this request.
+            safeguards: Server-side auto-mode safeguards, such as
+                `{"type": "dangerous_tool_use"}`. Anthropic judges the tool calls in the
+                response and reports its verdicts in `safeguard_results`. Requires a provider
+                with a native Anthropic Messages API.
             context_management: Anthropic context management configuration. The
                 `compact_20260112` strategy requires a supported model. Its `input_tokens`
                 trigger value must be at least 50,000 when provided; see
@@ -1129,6 +1241,10 @@ class AnyLLM(FilesMixin, ABC):
                 A string reuses an existing container. An object selects Skills for a fresh
                 container or reuses one while attaching Skills. See
                 [Anthropic's Skills container parameter](https://platform.claude.com/docs/en/build-with-claude/skills-guide#container-parameter).
+            inference_geo: Anthropic's region to run the request in, such as ``us``. When omitted,
+                Anthropic uses the workspace's ``default_inference_geo``. The response reports where
+                the request ran in ``usage.inference_geo``. Providers without a matching option raise
+                `UnsupportedParameterError`.
             output_format: Structured output, mirroring Anthropic's ``messages.parse``/
                 ``output_config``. Either a Pydantic ``BaseModel``/dataclass **type** (typed
                 ``parsed_output``) or a raw Anthropic ``output_config`` **dict** for non-Pydantic
@@ -1151,6 +1267,8 @@ class AnyLLM(FilesMixin, ABC):
             Streaming calls return an async iterator of MessageStreamEvent.
 
         Raises:
+            UnsupportedParameterError: If `inference_geo` is used with a provider that has no
+                matching option.
             ValueError: If an `output_format` type is combined with `stream=True` for a provider
                 that does not support streaming typed structured output.
             NotImplementedError: If `container`, `context_management`, or `betas` is used
@@ -1168,9 +1286,11 @@ class AnyLLM(FilesMixin, ABC):
             msg = "stream is not supported for output_format"
             raise ValueError(msg)
 
+        from any_llm.utils.messages_compat import without_bridged_thinking_signatures
+
         params = MessagesParams(
             model=model,
-            messages=messages,
+            messages=without_bridged_thinking_signatures(messages),
             max_tokens=max_tokens,
             system=system,
             temperature=temperature,
@@ -1185,12 +1305,17 @@ class AnyLLM(FilesMixin, ABC):
             cache_control=cache_control,
             prompt_cache_key=prompt_cache_key,
             service_tier=service_tier,
+            safeguards=safeguards,
             context_management=context_management,
             betas=betas,
             container=container,
+            inference_geo=inference_geo,
             output_format=output_format,
         )
         self._validate_prompt_cache_key(prompt_cache_key)
+        if inference_geo is not None and not self.SUPPORTS_MESSAGES_INFERENCE_GEO:
+            parameter_name = "inference_geo"
+            raise UnsupportedParameterError(parameter_name, self.PROVIDER_NAME)
         # The bridged path forwards these kwargs to _acompletion, so route timeout through the same
         # capability check the completion API uses rather than letting it reach the provider SDK raw.
         self._validate_and_forward_timeout(timeout, kwargs)
@@ -1220,8 +1345,8 @@ class AnyLLM(FilesMixin, ABC):
         if params.container is not None:
             msg = "container requires a provider with a native Anthropic Messages API"
             raise NotImplementedError(msg)
-        if params.context_management is not None or params.betas:
-            msg = "context_management and betas require a provider with a native Anthropic Messages API"
+        if params.safeguards is not None or params.context_management is not None or params.betas:
+            msg = "safeguards, context_management and betas require a provider with a native Anthropic Messages API"
             raise NotImplementedError(msg)
 
         from any_llm.types.completion import CompletionParams
@@ -1287,6 +1412,12 @@ class AnyLLM(FilesMixin, ABC):
                 raise
             finally:
                 await aclose_quietly(result)
+
+            if state.started and not state.finished:
+                # Without a finish_reason a complete message cannot be told from a cut one, so end it
+                # like the failure path above: usage, but no stop_reason and no message_stop.
+                yield usage_delta(None)
+                return
 
             # Emit the closing events after the full stream is consumed so trailing-chunk usage is included.
             if state.started:
@@ -1587,8 +1718,10 @@ class AnyLLM(FilesMixin, ABC):
         return run_async_in_sync(self.aembedding(model, inputs, **kwargs), allow_running_loop=allow_running_loop)
 
     @handle_exceptions()
-    async def aembedding(self, model: str, inputs: str | list[str], **kwargs: Any) -> CreateEmbeddingResponse:
-        return await self._aembedding(model, inputs, **kwargs)
+    async def aembedding(self, model: str, inputs: EmbeddingInputs, **kwargs: Any) -> CreateEmbeddingResponse:
+        check_embedding_inputs(self, inputs)
+        # Providers that accept content parts widen their own `_aembedding` signature.
+        return await self._aembedding(model, cast("str | list[str]", inputs), **kwargs)
 
     async def _aembedding(self, model: str, inputs: str | list[str], **kwargs: Any) -> CreateEmbeddingResponse:
         if not self.SUPPORTS_EMBEDDING:
@@ -2217,11 +2350,16 @@ class AnyLLM(FilesMixin, ABC):
         *,
         seconds: int | None = None,
         size: str | None = None,
+        resolution: str | None = None,
+        aspect_ratio: str | None = None,
         seed: int | None = None,
         negative_prompt: str | None = None,
         reference_images: list[str] | None = None,
+        reference_audios: list[str] | None = None,
+        reference_videos: list[str] | None = None,
         first_frame: str | None = None,
         last_frame: str | None = None,
+        generate_audio: bool | None = None,
         **kwargs: Any,
     ) -> VideoJob:
         """Start a video generation job asynchronously.
@@ -2234,12 +2372,17 @@ class AnyLLM(FilesMixin, ABC):
             model: Model identifier for the chosen provider (e.g., 'ByteDance/Seedance-2.0' for Together).
             prompt: A text description of the desired video.
             seconds: Length of the video in seconds.
-            size: Size of the video as ``WIDTHxHEIGHT`` (e.g., '1280x720').
+            size: Size of the video as ``WIDTHxHEIGHT`` (e.g., '1280x720'). Not combined with the next two.
+            resolution: How sharp, by short side: '480p', '720p', '1080p' or '4k'.
+            aspect_ratio: What shape, as ``WIDTH:HEIGHT`` (e.g., '16:9').
             seed: Seed for reproducible generation.
             negative_prompt: What the video should not contain.
             reference_images: Image URLs the video should take its subjects or style from.
+            reference_audios: Audio URLs the video should follow, for lip sync, beat-matched motion or a sound track.
+            reference_videos: Video URLs the video should take its motion, subjects or style from.
             first_frame: Image URL to start the video from.
             last_frame: Image URL to end the video on.
+            generate_audio: Whether the video carries a sound track. None leaves the provider's default.
             **kwargs: Additional provider-specific arguments that will be passed to the provider's API call.
 
         Returns:
@@ -2254,11 +2397,16 @@ class AnyLLM(FilesMixin, ABC):
             prompt=prompt,
             seconds=seconds,
             size=size,
+            resolution=resolution,
+            aspect_ratio=aspect_ratio,
             seed=seed,
             negative_prompt=negative_prompt,
             reference_images=reference_images,
+            reference_audios=reference_audios,
+            reference_videos=reference_videos,
             first_frame=first_frame,
             last_frame=last_frame,
+            generate_audio=generate_audio,
         )
         return await self._avideo_generation(params, **kwargs)
 
@@ -2293,6 +2441,31 @@ class AnyLLM(FilesMixin, ABC):
 
     async def _aretrieve_video(self, video_id: str, **kwargs: Any) -> VideoJob:
         msg = "Subclasses must implement _aretrieve_video method"
+        raise NotImplementedError(msg)
+
+    def complete_video_job(self, payload: dict[str, Any], *, model: str | None = None) -> VideoJob:
+        """Finish a video job from the callback its provider posted to the caller's webhook.
+
+        Some providers can deliver a video job to a webhook instead of holding the request open.
+        The caller serves that webhook and passes the body it receives here. The finished job is
+        returned, and ``retrieve_video`` reads it back in the same process. Nothing is sent to the
+        provider, so there is no async twin.
+
+        Args:
+            payload: The JSON body the provider posted to the webhook.
+            model: The model that rendered the job, for a callback that does not name it.
+
+        Returns:
+            The job the callback describes, usually `completed` or `failed`.
+
+        """
+        if not self.SUPPORTS_VIDEO_GENERATION:
+            msg = "Provider doesn't support video generation."
+            raise NotImplementedError(msg)
+        return self._complete_video_job(payload, model=model)
+
+    def _complete_video_job(self, payload: dict[str, Any], *, model: str | None) -> VideoJob:
+        msg = "Provider does not deliver video jobs to a webhook."
         raise NotImplementedError(msg)
 
     def poll_video(

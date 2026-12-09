@@ -10,6 +10,7 @@ from any_llm.any_llm import AnyLLM
 from any_llm.exceptions import UnsupportedParameterError
 from any_llm.types.responses import ParsedResponse, Response, ResponsesParams, ResponseStreamEvent
 from any_llm.utils.reasoning import replay_reasoning_content_as_reasoning
+from any_llm.utils.streaming import raise_on_incomplete_stream
 from any_llm.utils.structured_output import (
     build_responses_text_format,
     get_json_schema,
@@ -40,8 +41,14 @@ if TYPE_CHECKING:
     from groq.types.chat import ChatCompletion as GroqChatCompletion
     from groq.types.chat import ChatCompletionChunk as GroqChatCompletionChunk
 
+    from any_llm.types.audio import AudioSpeechParams
     from any_llm.types.completion import ChatCompletion, ChatCompletionChunk, CompletionParams
     from any_llm.types.model import Model
+
+# Groq's speech endpoint documents flac, mp3, mulaw, ogg and wav. Of any-llm's formats only these
+# three name the same container; opus and aac have no Groq equivalent (ogg does not promise an
+# opus stream) and pcm is not offered, so those are rejected rather than mapped.
+_SPEECH_RESPONSE_FORMATS = frozenset({"flac", "mp3", "wav"})
 
 
 class GroqProvider(AnyLLM):
@@ -64,6 +71,7 @@ class GroqProvider(AnyLLM):
     SUPPORTS_LIST_MODELS = True
     SUPPORTS_BATCH = False
     SUPPORTS_RERANK = False
+    SUPPORTS_AUDIO_SPEECH = True
 
     # The Groq SDK accepts a per-request `timeout` on its client calls, so it forwards unchanged.
     TIMEOUT_SUPPORT = "native"
@@ -122,18 +130,14 @@ class GroqProvider(AnyLLM):
     @override
     def _init_client(self, api_key: str | None = None, api_base: str | None = None, **kwargs: Any) -> None:
         self.api_key = api_key
+        base_url = kwargs.pop("base_url", None)
+        self.api_base = str(base_url or api_base or "https://api.groq.com").rstrip("/").removesuffix("/openai/v1")
         self.kwargs = kwargs
-        self.client = AsyncGroq(api_key=api_key, **kwargs)
+        self.client = AsyncGroq(api_key=api_key, base_url=self.api_base, **kwargs)
 
     async def _stream_async_completion(
         self, params: CompletionParams, **kwargs: Any
     ) -> AsyncIterator[ChatCompletionChunk]:
-        # Groq does not currently support streaming structured outputs.
-        # See https://console.groq.com/docs/structured-outputs
-        if params.stream and params.response_format:
-            msg = "stream and response_format"
-            raise UnsupportedParameterError(msg, self.PROVIDER_NAME)
-
         completion_kwargs = self._convert_completion_params(params, **kwargs)
         stream: GroqAsyncStream[GroqChatCompletionChunk] = await self.client.chat.completions.create(
             model=params.model_id,
@@ -145,7 +149,7 @@ class GroqProvider(AnyLLM):
             async for chunk in stream:
                 yield self._convert_completion_chunk_response(chunk)
 
-        return _stream()
+        return raise_on_incomplete_stream(_stream(), self.PROVIDER_NAME)
 
     @override
     async def _acompletion(
@@ -191,7 +195,7 @@ class GroqProvider(AnyLLM):
             raise UnsupportedParameterError(parameter, self.PROVIDER_NAME)
 
         client = AsyncOpenAI(
-            base_url="https://api.groq.com/openai/v1",
+            base_url=f"{self.api_base}/openai/v1",
             api_key=self.api_key,
             **self.kwargs,
         )
@@ -202,7 +206,11 @@ class GroqProvider(AnyLLM):
         if is_structured_output_type(response_format):
             create_kwargs.pop("text", None)
             if issubclass(response_format, BaseModel):
-                return await client.responses.parse(text_format=response_format, **create_kwargs, **kwargs)
+                # openai>=3.42 overloads parse() on parse_as, which the spread kwargs could carry, so mypy infers Any.
+                parsed: ParsedResponse[Any] = await client.responses.parse(
+                    text_format=response_format, **create_kwargs, **kwargs
+                )
+                return parsed
             create_kwargs["text"] = build_responses_text_format(response_format)
         elif isinstance(response_format, dict):
             create_kwargs["text"] = {"format": response_format}
@@ -219,3 +227,40 @@ class GroqProvider(AnyLLM):
     async def _alist_models(self, **kwargs: Any) -> Sequence[Model]:
         models_list = await self.client.models.list(**kwargs)
         return self._convert_list_models_response(models_list)
+
+    @override
+    async def _aspeech(self, params: AudioSpeechParams, **kwargs: Any) -> bytes:
+        """Generate speech through Groq's OpenAI-compatible ``/audio/speech`` endpoint.
+
+        Groq's TTS models (``canopylabs/orpheus-v1-english`` and ``canopylabs/orpheus-arabic-saudi``)
+        take ``model``, ``input``, ``voice``, ``response_format`` and ``speed``. Delivery is steered
+        with bracketed direction tags inside ``input`` such as ``[cheerful]``, so there is no
+        ``instructions`` field and it raises ``UnsupportedParameterError`` instead of being dropped.
+        See https://console.groq.com/docs/text-to-speech.
+        """
+        if params.instructions is not None:
+            parameter_name = "instructions"
+            raise UnsupportedParameterError(
+                parameter_name,
+                self.PROVIDER_NAME,
+                "Groq steers delivery with bracketed direction tags inside `input`, such as `[cheerful]`.",
+            )
+        if params.response_format is not None and params.response_format not in _SPEECH_RESPONSE_FORMATS:
+            parameter_name = "response_format"
+            raise UnsupportedParameterError(
+                parameter_name,
+                self.PROVIDER_NAME,
+                f"Groq speech returns {', '.join(sorted(_SPEECH_RESPONSE_FORMATS))}, not {params.response_format!r}.",
+            )
+
+        api_kwargs = params.to_api_kwargs()
+        api_kwargs.update(kwargs)
+        # Groq rejects omitted response_format on Orpheus models.
+        api_kwargs.setdefault("response_format", "wav")
+        response = await self.client.audio.speech.create(
+            model=params.model_id,
+            input=params.input,
+            voice=params.voice,
+            **api_kwargs,
+        )
+        return await response.read()

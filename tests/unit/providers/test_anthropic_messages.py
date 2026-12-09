@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-import httpx
+import httpx2
 import pytest
 from anthropic import transform_schema
 from anthropic.types import Message, TextBlock, ThinkingBlock, ToolUseBlock, Usage
@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from any_llm.exceptions import InvalidRequestError, UnsupportedParameterError
 from any_llm.providers.anthropic.anthropic import AnthropicProvider
 from any_llm.providers.anthropic.base import BaseAnthropicProvider, _messages_betas, _pop_anthropic_beta_header
-from any_llm.types.completion import CompletionParams, ReasoningEffort
+from any_llm.types.completion import ChatCompletion, CompletionParams, ReasoningEffort
 from any_llm.types.messages import (
     CompactionDelta,
     ContentBlockDeltaEvent,
@@ -405,13 +405,13 @@ async def test_amessages_output_format_container_uses_beta_parse_when_betas_requ
 
 @pytest.mark.asyncio
 async def test_anthropic_sdk_accepts_completion_sampling_parameters() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json=_sdk_message_response())
+        return httpx2.Response(200, json=_sdk_message_response())
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         provider = AnthropicProvider(api_key="test-key", http_client=http_client)
         await provider._acompletion(
             CompletionParams(
@@ -439,23 +439,23 @@ async def test_anthropic_sdk_accepts_completion_sampling_parameters() -> None:
 async def test_anthropic_sdk_preserves_reasoning_effort_thinking(
     model: str, stream: bool, effort: ReasoningEffort, thinking: dict[str, str] | None
 ) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if stream:
             events = [
                 ("message_start", {"type": "message_start", "message": _sdk_message_response()}),
                 ("message_stop", {"type": "message_stop"}),
             ]
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 text="".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events),
             )
-        return httpx.Response(200, json=_sdk_message_response())
+        return httpx2.Response(200, json=_sdk_message_response())
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         provider = AnthropicProvider(api_key="test-key", http_client=http_client)
         response = await provider._acompletion(
             CompletionParams(
@@ -481,13 +481,13 @@ async def test_anthropic_sdk_preserves_reasoning_effort_thinking(
 
 @pytest.mark.asyncio
 async def test_anthropic_sdk_accepts_native_messages_parameters() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json=_sdk_message_response())
+        return httpx2.Response(200, json=_sdk_message_response())
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         provider = AnthropicProvider(api_key="test-key", http_client=http_client)
         result = await provider._amessages(
             MessagesParams(
@@ -512,9 +512,197 @@ async def test_anthropic_sdk_accepts_native_messages_parameters() -> None:
     assert request_body["service_tier"] == "standard_only"
 
 
+class _Region(BaseModel):
+    name: str
+
+
+def _sdk_sse_response(message: dict[str, Any]) -> httpx2.Response:
+    events = [
+        ("message_start", {"type": "message_start", "message": message}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events),
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "output_format",
+    [None, _Region, {"format": {"type": "json_schema", "schema": {"type": "object"}}}],
+    ids=["plain", "typed", "raw"],
+)
+@pytest.mark.parametrize("betas", [None, ["compact-2026-01-12"]], ids=["ga", "beta"])
+@pytest.mark.asyncio
+async def test_anthropic_sdk_sends_inference_geo(
+    stream: bool, output_format: type | dict[str, Any] | None, betas: list[str] | None
+) -> None:
+    requests: list[httpx2.Request] = []
+    message = {**_sdk_message_response(), "content": [{"type": "text", "text": '{"name": "us"}'}]}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return _sdk_sse_response(message) if stream else httpx2.Response(200, json=message)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+        result = await provider.amessages(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=1024,
+            stream=stream,
+            output_format=output_format,
+            betas=betas,
+            inference_geo="us",
+        )
+        if stream:
+            assert isinstance(result, AsyncIterator)
+            async for _ in result:
+                pass
+
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["inference_geo"] == "us"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_sdk_caller_extra_body_overrides_inference_geo_on_typed_parse() -> None:
+    requests: list[httpx2.Request] = []
+    message = {**_sdk_message_response(), "content": [{"type": "text", "text": '{"name": "us"}'}]}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=message)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+        await provider.amessages(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=1024,
+            output_format=_Region,
+            inference_geo="us",
+            extra_body={"inference_geo": "global", "custom_field": "kept"},
+        )
+
+    request_body = json.loads(requests[0].content)
+    assert request_body["inference_geo"] == "global"
+    assert request_body["custom_field"] == "kept"
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected_geo", "expected_tier"),
+    [({"inference_geo": "us", "service_tier": "priority"}, "us", "priority"), ({}, None, None)],
+    ids=["reported", "absent"],
+)
+@pytest.mark.asyncio
+async def test_anthropic_completion_reports_inference_geo_and_service_tier(
+    reported: dict[str, str], expected_geo: str | None, expected_tier: str | None
+) -> None:
+    message = _sdk_message_response()
+    message["usage"] = {**message["usage"], **reported}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=message)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+        completion = await provider.acompletion(
+            model="claude-opus-5", messages=[{"role": "user", "content": "Hello"}], max_tokens=1024
+        )
+
+    assert isinstance(completion, ChatCompletion)
+    assert completion.usage is not None
+    assert completion.usage.inference_geo == expected_geo
+    assert completion.service_tier == expected_tier
+
+
+@pytest.mark.asyncio
+async def test_anthropic_completion_stream_reports_inference_geo_from_message_start() -> None:
+    start_message = {**_sdk_message_response(), "content": [], "stop_reason": None}
+    start_message["usage"] = {
+        "input_tokens": 10,
+        "output_tokens": 1,
+        "inference_geo": "us",
+        "service_tier": "standard",
+    }
+    events = [
+        ("message_start", {"type": "message_start", "message": start_message}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}},
+        ),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 5},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events),
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+        stream = await provider.acompletion(
+            model="claude-opus-5", messages=[{"role": "user", "content": "Hello"}], max_tokens=1024, stream=True
+        )
+        assert isinstance(stream, AsyncIterator)
+        chunks = [chunk async for chunk in stream]
+
+    usage_chunks = [chunk for chunk in chunks if chunk.usage is not None]
+    assert len(usage_chunks) == 1
+    usage_chunk = usage_chunks[0]
+    assert usage_chunk.usage is not None
+    assert usage_chunk.usage.completion_tokens == 5
+    assert usage_chunk.usage.inference_geo == "us"
+    assert usage_chunk.service_tier == "standard"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_sdk_caller_extra_body_overrides_sampling_parameters() -> None:
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_sdk_message_response())
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+        await provider._amessages(
+            MessagesParams(
+                model="claude-3-5-sonnet",
+                messages=[{"role": "user", "content": "Hello"}],
+                max_tokens=1024,
+                temperature=0.7,
+                top_p=0.9,
+            ),
+            extra_body={"temperature": 0.2, "custom_field": "kept"},
+        )
+
+    request_body = json.loads(requests[0].content)
+    assert request_body["temperature"] == 0.2
+    assert request_body["top_p"] == 0.9
+    assert request_body["custom_field"] == "kept"
+
+
 @pytest.mark.asyncio
 async def test_anthropic_sdk_forwards_container_skills_object() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
     container = {
         "id": "container_123",
         "skills": [
@@ -523,11 +711,11 @@ async def test_anthropic_sdk_forwards_container_skills_object() -> None:
         ],
     }
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json=_sdk_message_response())
+        return httpx2.Response(200, json=_sdk_message_response())
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         provider = AnthropicProvider(api_key="test-key", http_client=http_client)
         result = await provider._amessages(
             MessagesParams(
@@ -592,13 +780,13 @@ def test_messages_entrypoint_forwards_container_skills_object() -> None:
 
 @pytest.mark.asyncio
 async def test_amessages_rejects_prompt_cache_key_before_client_call() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(500)
+        return httpx2.Response(500)
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     try:
         with pytest.raises(UnsupportedParameterError, match="prompt_cache_key"):
@@ -616,13 +804,13 @@ async def test_amessages_rejects_prompt_cache_key_before_client_call() -> None:
 
 @pytest.mark.asyncio
 async def test_acompletion_rejects_prompt_cache_key_before_client_call() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(500)
+        return httpx2.Response(500)
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     try:
         with pytest.raises(UnsupportedParameterError, match="prompt_cache_key"):
@@ -639,11 +827,11 @@ async def test_acompletion_rejects_prompt_cache_key_before_client_call() -> None
 
 @pytest.mark.asyncio
 async def test_amessages_context_compaction_uses_beta_resource_and_preserves_response() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             headers={"request-id": "req_test"},
             json={
@@ -670,7 +858,7 @@ async def test_amessages_context_compaction_uses_beta_resource_and_preserves_res
             },
         )
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     context_management = {"edits": [{"type": "compact_20260112"}]}
     params = MessagesParams(
@@ -695,7 +883,6 @@ async def test_amessages_context_compaction_uses_beta_resource_and_preserves_res
     assert len(requests) == 1
     request = requests[0]
     assert request.url.path == "/v1/messages"
-    assert request.url.query == b"beta=true"
     assert request.headers["anthropic-beta"] == "compact-2026-01-12"
     request_body = json.loads(request.content)
     assert request_body["context_management"] == context_management
@@ -863,11 +1050,11 @@ def test_pop_anthropic_beta_header_preserves_unparseable_values(value: object) -
 
 @pytest.mark.asyncio
 async def test_amessages_merges_beta_extra_header_with_inferred_betas() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "id": "msg_test",
@@ -886,7 +1073,7 @@ async def test_amessages_merges_beta_extra_header_with_inferred_betas() -> None:
         "x-custom-header": "custom-value",
     }
     original_extra_headers = extra_headers.copy()
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -901,7 +1088,6 @@ async def test_amessages_merges_beta_extra_header_with_inferred_betas() -> None:
         await http_client.aclose()
 
     request = requests[0]
-    assert request.url.query == b"beta=true"
     assert request.headers["anthropic-beta"] == "compact-2026-01-12,fast-mode-2026-02-01"
     assert request.headers["x-custom-header"] == "custom-value"
     assert extra_headers == original_extra_headers
@@ -909,11 +1095,11 @@ async def test_amessages_merges_beta_extra_header_with_inferred_betas() -> None:
 
 @pytest.mark.asyncio
 async def test_amessages_routes_beta_extra_header_through_beta_resource() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "id": "msg_test",
@@ -927,7 +1113,7 @@ async def test_amessages_routes_beta_extra_header_through_beta_resource() -> Non
             },
         )
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -940,7 +1126,6 @@ async def test_amessages_routes_beta_extra_header_through_beta_resource() -> Non
     finally:
         await http_client.aclose()
 
-    assert requests[0].url.query == b"beta=true"
     assert requests[0].headers["anthropic-beta"] == "fast-mode-2026-02-01"
 
 
@@ -948,8 +1133,8 @@ async def test_amessages_routes_beta_extra_header_through_beta_resource() -> Non
 async def test_amessages_beta_extra_header_suppresses_unknown_edit_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200,
             json={
                 "id": "msg_test",
@@ -963,7 +1148,7 @@ async def test_amessages_beta_extra_header_suppresses_unknown_edit_warning(
             },
         )
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -1019,11 +1204,11 @@ async def test_amessages_beta_extra_header_suppresses_unknown_edit_warning(
 async def test_amessages_selects_betas_for_context_management(
     context_management: dict[str, Any] | None, betas: list[str] | None, expected_betas: str
 ) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             headers={"request-id": "req_test"},
             json={
@@ -1038,7 +1223,7 @@ async def test_amessages_selects_betas_for_context_management(
             },
         )
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -1058,8 +1243,8 @@ async def test_amessages_selects_betas_for_context_management(
 
 @pytest.mark.asyncio
 async def test_amessages_streams_beta_compaction_events() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.query == b"beta=true"
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["anthropic-beta"] == "compact-2026-01-12"
         events = [
             (
                 "message_start",
@@ -1110,9 +1295,9 @@ async def test_amessages_streams_beta_compaction_events() -> None:
             ("message_stop", {"type": "message_stop"}),
         ]
         body = "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events)
-        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -1167,8 +1352,8 @@ async def test_amessages_streams_beta_compaction_events() -> None:
 
 @pytest.mark.asyncio
 async def test_amessages_streams_beta_only_content_block() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.query == b"beta=true"
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["anthropic-beta"] == "mcp-client-2025-04-04"
         events = [
             (
                 "message_start",
@@ -1212,9 +1397,9 @@ async def test_amessages_streams_beta_only_content_block() -> None:
             ("message_stop", {"type": "message_stop"}),
         ]
         body = "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events)
-        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -1273,9 +1458,7 @@ async def test_amessages_non_streaming_with_all_params() -> None:
 
     call_kwargs = mock_client.messages.create.call_args.kwargs
     assert call_kwargs["system"] == "Be helpful"
-    assert call_kwargs["temperature"] == 0.7
-    assert call_kwargs["top_p"] == 0.9
-    assert call_kwargs["top_k"] == 40
+    assert call_kwargs["extra_body"] == {"temperature": 0.7, "top_p": 0.9, "top_k": 40}
     assert call_kwargs["stop_sequences"] == ["END"]
     assert call_kwargs["tools"] == [{"name": "fn", "description": "d", "input_schema": {}}]
     assert call_kwargs["tool_choice"] == {"type": "auto"}
@@ -1286,13 +1469,13 @@ async def test_amessages_non_streaming_with_all_params() -> None:
 @pytest.mark.parametrize("beta_header", ["future-beta", b"future-beta"])
 @pytest.mark.asyncio
 async def test_amessages_sdk_accepts_normalized_beta_header(beta_header: str | bytes) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json=_sdk_message_response())
+        return httpx2.Response(200, json=_sdk_message_response())
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -1362,9 +1545,7 @@ async def test_amessages_output_format_uses_native_parse() -> None:
     # output_format is passed to parse as its dedicated kwarg; other params still flow through.
     call_kwargs = mock_client.messages.parse.call_args.kwargs
     assert call_kwargs["output_format"] is City
-    assert call_kwargs["temperature"] == 0.5
-    assert call_kwargs["top_p"] == 0.9
-    assert call_kwargs["top_k"] == 40
+    assert call_kwargs["extra_body"] == {"temperature": 0.5, "top_p": 0.9, "top_k": 40}
 
 
 @pytest.mark.asyncio
@@ -1424,11 +1605,11 @@ async def test_amessages_effort_only_output_config_reaches_create() -> None:
 async def test_public_amessages_without_schema_returns_message_response() -> None:
     """amessages with an effort-only output config takes the create path and returns a plain MessageResponse."""
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         assert json.loads(request.content)["output_config"] == {"effort": "high"}
-        return httpx.Response(200, json=_sdk_message_response())
+        return httpx2.Response(200, json=_sdk_message_response())
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
         provider = AnthropicProvider(api_key="test-key", http_client=http_client)
         result = await provider.amessages(
             model="test-model",
@@ -1616,9 +1797,9 @@ async def test_amessages_typed_output_format_streams_through_sdk_transport() -> 
     class City(BaseModel):
         city: str
 
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         events = [
             (
@@ -1661,9 +1842,9 @@ async def test_amessages_typed_output_format_streams_through_sdk_transport() -> 
             ("message_stop", {"type": "message_stop"}),
         ]
         body = "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events)
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     try:
         result = await provider.amessages(
@@ -1692,13 +1873,13 @@ async def test_public_amessages_parsed_result_type(beta_kwargs: dict[str, Any], 
     class City(BaseModel):
         city: str
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
             200,
             json=_make_message(content=[TextBlock(type="text", text='{"city":"Paris"}')]).model_dump(mode="json"),
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = AnthropicProvider(api_key="test-key", http_client=client)
         result = await provider.amessages(
             model="test-model",
@@ -1779,7 +1960,7 @@ async def test_amessages_streaming_delegates_to_stream_method() -> None:
     )
     await BaseAnthropicProvider._amessages(provider, params)
     call_kwargs = provider._stream_messages_async.call_args.kwargs
-    assert call_kwargs["top_p"] == 0.9
+    assert call_kwargs["extra_body"] == {"top_p": 0.9}
 
 
 @pytest.mark.asyncio
@@ -1897,7 +2078,7 @@ async def test_stream_messages_async_emits_events() -> None:
 async def test_amessages_stream_preserves_accumulated_stop_event_payloads() -> None:
     """The SDK's stream helper attaches the accumulated message and block to the stop events."""
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.url.query == b""
         request_body = json.loads(request.content)
         assert request_body["temperature"] == 0.7
@@ -1940,9 +2121,9 @@ async def test_amessages_stream_preserves_accumulated_stop_event_payloads() -> N
             ("message_stop", {"type": "message_stop"}),
         ]
         body = "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events)
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     provider = AnthropicProvider(api_key="test-key", http_client=http_client)
     params = MessagesParams(
         model="claude-opus-5",
@@ -2089,3 +2270,147 @@ async def test_amessages_strips_bridge_extra_content_from_blocks() -> None:
     ]
     assert sent[2] == _GEMINI_SIGNED_CONVERSATION[2]
     assert "extra_content" in params.messages[1]["content"][0]
+
+
+_SAFEGUARD_VERDICTS: list[dict[str, Any]] = [
+    {
+        "type": "dangerous_tool_use",
+        "status": {
+            "type": "available",
+            "tool_uses": {
+                "toolu_01probe": {
+                    "type": "evaluated",
+                    "outcome": "flagged",
+                    "explanation": "[Credential Exploration]",
+                }
+            },
+        },
+    }
+]
+
+
+@pytest.mark.asyncio
+async def test_amessages_sends_safeguards_and_keeps_verdicts() -> None:
+    """Auto-mode safeguards ride the request body and their verdicts survive the response."""
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        seen["body"] = json.loads(request.content)
+        body = {**_sdk_message_response(), "safeguard_results": _SAFEGUARD_VERDICTS}
+        return httpx2.Response(200, json=body)
+
+    safeguards = [{"type": "dangerous_tool_use", "classifier_context": {"v": 1, "permission_mode": "auto"}}]
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+    params = MessagesParams(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "Run: echo hello"}],
+        max_tokens=256,
+        safeguards=safeguards,
+    )
+
+    try:
+        result = await provider._amessages(params)
+    finally:
+        await http_client.aclose()
+
+    assert seen["body"]["safeguards"] == safeguards
+    assert isinstance(result, MessageResponse)
+    assert result.safeguard_results == _SAFEGUARD_VERDICTS
+
+
+@pytest.mark.asyncio
+async def test_amessages_streaming_keeps_safeguard_results() -> None:
+    """The verdicts arrive with the final delta and must survive the event conversion."""
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        events = [
+            (
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_test123",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 10, "output_tokens": 0},
+                    },
+                },
+            ),
+            (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_01probe", "name": "Bash", "input": {}},
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": "tool_use",
+                        "stop_sequence": None,
+                        "safeguard_results": _SAFEGUARD_VERDICTS,
+                    },
+                    "usage": {"output_tokens": 5},
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        body = "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events)
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+    params = MessagesParams(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "Run: echo hello"}],
+        max_tokens=256,
+        stream=True,
+        safeguards=[{"type": "dangerous_tool_use", "classifier_context": {"v": 1}}],
+    )
+
+    try:
+        stream = await provider._amessages(params)
+        assert isinstance(stream, AsyncIterator)
+        collected = [event async for event in stream]
+    finally:
+        await http_client.aclose()
+
+    message_delta = collected[-2]
+    assert isinstance(message_delta, MessageDeltaEvent)
+    assert message_delta.delta.safeguard_results == _SAFEGUARD_VERDICTS
+
+
+@pytest.mark.asyncio
+async def test_amessages_safeguards_keeps_a_caller_extra_body_value() -> None:
+    """A caller's explicit extra_body value wins, as it does for inference_geo."""
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx2.Response(200, json=_sdk_message_response())
+
+    caller = [{"type": "dangerous_tool_use", "classifier_context": {"v": 2}}]
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = AnthropicProvider(api_key="test-key", http_client=http_client)
+    params = MessagesParams(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "Hello"}],
+        max_tokens=256,
+        safeguards=[{"type": "dangerous_tool_use"}],
+    )
+
+    try:
+        await provider._amessages(params, extra_body={"safeguards": caller})
+    finally:
+        await http_client.aclose()
+
+    assert seen["body"]["safeguards"] == caller

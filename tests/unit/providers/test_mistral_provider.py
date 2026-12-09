@@ -1,3 +1,5 @@
+import base64
+import json
 from inspect import signature
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -5,11 +7,175 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from pydantic import BaseModel
 
-from any_llm.providers.mistral.utils import _patch_messages
+from any_llm.exceptions import UnsupportedParameterError
+from any_llm.providers.mistral.utils import (
+    _create_mistral_completion_from_response,
+    _create_openai_chunk_from_mistral_chunk,
+    _patch_messages,
+)
 from any_llm.types.completion import CompletionParams
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+
+@pytest.mark.parametrize("arguments", [{}, {"city": "東京"}, "", "{}", '{"city":'])
+def test_completion_preserves_tool_arguments(arguments: dict[str, Any] | str) -> None:
+    from mistralai.client.models import ChatCompletionResponse
+
+    response = ChatCompletionResponse.model_validate(
+        {
+            "id": "chatcmpl-tool-arguments",
+            "object": "chat.completion",
+            "model": "mistral-small-latest",
+            "created": 1,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [{"id": "call_1", "function": {"name": "lookup", "arguments": arguments}}],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        }
+    )
+
+    completion = _create_mistral_completion_from_response(response, model="mistral-small-latest")
+
+    tool_calls = completion.choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    tool_call = tool_calls[0]
+    assert tool_call.type == "function"
+    assert tool_call.id == "call_1"
+    assert tool_call.function.name == "lookup"
+    if isinstance(arguments, dict):
+        assert json.loads(tool_call.function.arguments) == arguments
+    else:
+        assert tool_call.function.arguments == arguments
+
+
+@pytest.mark.parametrize("arguments", [{}, {"city": "東京"}, "", "{}", '{"city":'])
+def test_streaming_preserves_tool_arguments(arguments: dict[str, Any] | str) -> None:
+    from mistralai.client.models import CompletionEvent
+
+    event = CompletionEvent.model_validate(
+        {
+            "data": {
+                "id": "chatcmpl-tool-arguments",
+                "model": "mistral-small-latest",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": None,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "index": 2,
+                                    "function": {"name": "lookup", "arguments": arguments},
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+        }
+    )
+
+    chunk = _create_openai_chunk_from_mistral_chunk(event)
+
+    tool_calls = chunk.choices[0].delta.tool_calls
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    tool_call = tool_calls[0]
+    assert tool_call.type == "function"
+    assert tool_call.id == "call_1"
+    assert tool_call.index == 2
+    assert tool_call.function is not None
+    assert tool_call.function.name == "lookup"
+    if isinstance(arguments, dict):
+        assert tool_call.function.arguments is not None
+        assert json.loads(tool_call.function.arguments) == arguments
+    else:
+        assert tool_call.function.arguments == arguments
+
+
+def test_streaming_keeps_argument_fragments_that_follow_a_calls_first_delta() -> None:
+    """DeepSeek on Mistral sends the id and name once, then fragments with ``id=None`` and ``name=""``."""
+    from mistralai.client.models import CompletionEvent
+
+    def event(tool_call: dict[str, Any]) -> CompletionEvent:
+        return CompletionEvent.model_validate(
+            {
+                "data": {
+                    "id": "chatcmpl-1",
+                    "model": "deepseek-v4-1-flash-1017",
+                    "created": 1,
+                    "choices": [{"index": 0, "finish_reason": None, "delta": {"tool_calls": [tool_call]}}],
+                }
+            }
+        )
+
+    deltas = [
+        {"id": "chatcmpl-tool-1", "index": 0, "function": {"name": "Bash", "arguments": ""}},
+        {"index": 0, "function": {"name": "", "arguments": '{"command": '}},
+        {"index": 0, "function": {"name": "", "arguments": ""}},
+        {"index": 0, "function": {"name": "", "arguments": '"ls"}'}},
+    ]
+    converted = [_create_openai_chunk_from_mistral_chunk(event(delta)).choices[0].delta.tool_calls for delta in deltas]
+
+    assert converted[2] == []
+    fragments = [tool_call for tool_calls in converted for tool_call in tool_calls or []]
+    first, *rest = fragments
+    assert (first.id, first.type, first.function and first.function.name) == ("chatcmpl-tool-1", "function", "Bash")
+    assert all(f.id is None and f.type is None and f.function and f.function.name is None for f in rest)
+    assert all(f.index == 0 for f in fragments)
+    assert "".join(f.function.arguments or "" for f in fragments if f.function) == '{"command": "ls"}'
+
+
+@pytest.mark.parametrize("tool_fields", [{}, {"tool_calls": None}, {"tool_calls": []}])
+def test_converters_preserve_absent_tool_calls(tool_fields: dict[str, Any]) -> None:
+    from mistralai.client.models import ChatCompletionResponse, CompletionEvent
+
+    response = ChatCompletionResponse.model_validate(
+        {
+            "id": "chatcmpl-no-tools",
+            "object": "chat.completion",
+            "model": "mistral-small-latest",
+            "created": 1,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Hello", **tool_fields},
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        }
+    )
+    event = CompletionEvent.model_validate(
+        {
+            "data": {
+                "id": "chatcmpl-no-tools",
+                "model": "mistral-small-latest",
+                "created": 1,
+                "choices": [{"index": 0, "finish_reason": None, "delta": {"content": "Hello", **tool_fields}}],
+            }
+        }
+    )
+
+    completion = _create_mistral_completion_from_response(response, model="mistral-small-latest")
+    chunk = _create_openai_chunk_from_mistral_chunk(event)
+
+    assert completion.choices[0].message.tool_calls is None
+    assert completion.choices[0].message.content == "Hello"
+    assert chunk.choices[0].delta.tool_calls is None
+    assert chunk.choices[0].delta.content == "Hello"
 
 
 def test_patch_messages_noop_when_no_tool_before_user() -> None:
@@ -597,7 +763,7 @@ async def test_user_parameter_excluded_streaming() -> None:
         mock_choice = Mock()
         mock_choice.delta = mock_delta
         mock_choice.index = 0
-        mock_choice.finish_reason = None
+        mock_choice.finish_reason = "stop"
 
         mock_chunk = Mock()
         mock_chunk.data = Mock()
@@ -1700,3 +1866,160 @@ async def test_acompletion_forwards_prompt_cache_key() -> None:
         )
 
         assert mocked_mistral.return_value.chat.complete_async.call_args[1]["prompt_cache_key"] == "tenant-1"
+
+
+def _mock_speech_client(mocked_mistral: Mock, audio: bytes = b"RIFF-fake-wav") -> AsyncMock:
+    response = Mock()
+    response.audio_data = base64.b64encode(audio).decode()
+    complete = AsyncMock(return_value=response)
+    mocked_mistral.return_value.audio.speech.complete_async = complete
+    return complete
+
+
+@pytest.mark.asyncio
+async def test_speech_sends_voice_as_voice_id_and_decodes_base64() -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral, audio=b"audio-bytes")
+        provider = MistralProvider(api_key="test-api-key")
+
+        result = await provider._aspeech(
+            AudioSpeechParams(model_id="voxtral-mini-tts-2603", input="Hello", voice="en_paul_neutral")
+        )
+
+    assert result == b"audio-bytes"
+    complete.assert_awaited_once_with(model="voxtral-mini-tts-2603", input="Hello", voice_id="en_paul_neutral")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["pcm", "wav", "mp3", "flac", "opus"])
+async def test_speech_forwards_supported_response_format(response_format: str) -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral)
+        provider = MistralProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(
+                model_id="voxtral-mini-tts-2603",
+                input="Hello",
+                voice="en_paul_neutral",
+                response_format=response_format,  # type: ignore[arg-type]
+            )
+        )
+
+    assert complete.call_args.kwargs["response_format"] == response_format
+
+
+@pytest.mark.asyncio
+async def test_speech_forwards_extra_kwargs_to_sdk() -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral)
+        provider = MistralProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(model_id="voxtral-mini-tts-2603", input="Hello", voice="en_paul_neutral"),
+            ref_audio="base64-clip",
+        )
+
+    assert complete.call_args.kwargs["ref_audio"] == "base64-clip"
+
+
+@pytest.mark.asyncio
+async def test_speech_translates_timeout_to_timeout_ms() -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral)
+        provider = MistralProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(model_id="voxtral-mini-tts-2603", input="Hello", voice="en_paul_neutral"),
+            timeout=2.5,
+        )
+
+    assert complete.call_args.kwargs["timeout_ms"] == 2500
+    assert "timeout" not in complete.call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_speech_rejects_aac() -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral)
+        provider = MistralProvider(api_key="test-api-key")
+
+        with pytest.raises(UnsupportedParameterError, match="response_format") as excinfo:
+            await provider._aspeech(
+                AudioSpeechParams(
+                    model_id="voxtral-mini-tts-2603", input="Hello", voice="en_paul_neutral", response_format="aac"
+                )
+            )
+
+    assert "aac" in str(excinfo.value)
+    complete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_speech_rejects_stream() -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral)
+        provider = MistralProvider(api_key="test-api-key")
+
+        with pytest.raises(UnsupportedParameterError, match="stream"):
+            await provider._aspeech(
+                AudioSpeechParams(model_id="voxtral-mini-tts-2603", input="Hello", voice="en_paul_neutral"),
+                stream=True,
+            )
+
+    complete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_speech_forwards_stream_false() -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral)
+        provider = MistralProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(model_id="voxtral-mini-tts-2603", input="Hello", voice="en_paul_neutral"),
+            stream=False,
+        )
+
+    assert complete.call_args.kwargs["stream"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [("instructions", "Speak slowly"), ("speed", 1.5)])
+async def test_speech_rejects_instructions_and_speed(field: str, value: Any) -> None:
+    from any_llm.providers.mistral.mistral import MistralProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.mistral.mistral.Mistral") as mocked_mistral:
+        complete = _mock_speech_client(mocked_mistral)
+        provider = MistralProvider(api_key="test-api-key")
+
+        with pytest.raises(UnsupportedParameterError, match=field):
+            await provider._aspeech(
+                AudioSpeechParams(
+                    model_id="voxtral-mini-tts-2603", input="Hello", voice="en_paul_neutral", **{field: value}
+                )
+            )
+
+    complete.assert_not_called()

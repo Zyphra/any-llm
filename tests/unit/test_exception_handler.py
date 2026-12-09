@@ -4,6 +4,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openai._models import construct_type
+from openai.types.chat import ChatCompletionChunk as OpenAIChatCompletionChunk
 from pydantic import BaseModel, ValidationError
 
 from any_llm.exceptions import (
@@ -28,6 +30,7 @@ from any_llm.utils.exception_handler import (
     _handle_exception,
     convert_exception,
     handle_exceptions,
+    raise_for_error_chunk,
 )
 
 
@@ -418,11 +421,27 @@ def test_convert_exception_prefers_retry_after_from_the_response_over_ms_on_the_
     assert result.retry_after == "9"
 
 
-@pytest.mark.parametrize("value", ["soon", "-5", "nan", "inf", "", True, 1.5, object()])
+@pytest.mark.parametrize(
+    "value", ["soon", "-5", "nan", "inf", "", "1e1000000", "1e999999", "1e-999999", True, 1.5, object()]
+)
 def test_convert_exception_rejects_unusable_retry_after_ms_values(value: object) -> None:
     error = _ResponseStatusError(429, "Rate limit exceeded")
     error.response.headers = {"retry-after-ms": value}  # type: ignore[attr-defined]
     result = convert_exception(error, "openai")
+    assert isinstance(result, RateLimitError)
+    assert result.retry_after is None
+
+
+@pytest.mark.parametrize(
+    "details",
+    [None, "quota exceeded", {"error": "quota exceeded"}, {"error": {"details": "RetryInfo"}}, {"error": {}}],
+    ids=["none", "string-body", "string-error", "string-details", "no-details"],
+)
+def test_convert_exception_ignores_a_details_body_without_retry_info(details: object) -> None:
+    error = _ResponseStatusError(429, "Rate limit exceeded")
+    error.response.headers = {}  # type: ignore[attr-defined]
+    error.details = details  # type: ignore[attr-defined]
+    result = convert_exception(error, "gemini")
     assert isinstance(result, RateLimitError)
     assert result.retry_after is None
 
@@ -533,7 +552,7 @@ def test_malformed_response_value_error_is_still_a_provider_error() -> None:
     ("sdk_module", "http_module"),
     [
         ("openai", "httpx2"),
-        ("anthropic", "httpx"),
+        ("anthropic", "httpx2"),
         ("groq", "httpx"),
         ("together", "httpx"),
         ("cerebras.cloud.sdk", "httpx"),
@@ -655,20 +674,23 @@ def test_rejected_request_falls_back_to_invalid_request(status_code: int) -> Non
     [
         (
             "anthropic",
-            "Error code: 400 - {'type': 'error', 'error': {'type': 'invalid_request_error', "
-            "'message': 'prompt is too long: 208310 tokens > 200000 maximum'}}",
+            (
+                "Error code: 400 - {'type': 'error', 'error': {'type': 'invalid_request_error', "
+                "'message': 'prompt is too long: 208310 tokens > 200000 maximum'}}"
+            ),
         ),
         (
             "gemini",
-            "400 INVALID_ARGUMENT. {'error': {'code': 400, 'message': 'The input token count (1200000) "
-            "exceeds the maximum number of tokens allowed (1048576).', 'status': 'INVALID_ARGUMENT'}}",
+            (
+                "400 INVALID_ARGUMENT. {'error': {'code': 400, 'message': 'The input token count (1200000) "
+                "exceeds the maximum number of tokens allowed (1048576).', 'status': 'INVALID_ARGUMENT'}}"
+            ),
         ),
     ],
 )
 def test_provider_context_window_overflow_is_context_length_exceeded(provider: str, message: str) -> None:
     """Anthropic and Gemini word a context-window overflow without "context length",
-    and their 400 bodies mention "invalid", so without their own wording these
-    landed on InvalidRequestError."""
+    and their 400 bodies also mention "invalid", which the broader pattern would claim."""
     assert type(convert_exception(_StatusError(400, message), provider)) is ContextLengthExceededError
 
 
@@ -1035,3 +1057,123 @@ def test_handle_exception_skips_the_provider_without_unified_exceptions() -> Non
         _handle_exception(original, "test", unified_exceptions=False, classify=classify)
 
     classify.assert_not_called()
+
+
+def test_handle_exception_names_the_provider_on_an_unnamed_any_llm_error() -> None:
+    """An AnyLLMError raised by any-llm's own conversion code gets the provider's name."""
+    original = ProviderError("boom")
+
+    with pytest.raises(ProviderError) as raised:
+        _handle_exception(original, "fireworks")
+
+    assert raised.value is original
+    assert raised.value.provider_name == "fireworks"
+
+
+def test_handle_exception_keeps_the_provider_name_an_any_llm_error_already_has() -> None:
+    original = ProviderError("boom", provider_name="openai")
+
+    with pytest.raises(ProviderError):
+        _handle_exception(original, "openrouter")
+
+    assert original.provider_name == "openai"
+
+
+@pytest.mark.parametrize(
+    ("chunk", "expected_class", "status_code", "code", "error_type"),
+    [
+        (
+            {"error": {"message": "Engine overloaded", "type": "internal_server_error", "code": "internal_error"}},
+            ProviderError,
+            None,
+            "internal_error",
+            "internal_server_error",
+        ),
+        ({"error": {"message": "Slow down", "code": 429}}, RateLimitError, 429, None, None),
+        ({"error": {"message": "Upstream failed", "code": 502}}, UpstreamProviderError, 502, None, None),
+        (
+            {"error": {"message": "Too many requests", "type": "rate_limit_error"}},
+            RateLimitError,
+            None,
+            None,
+            "rate_limit_error",
+        ),
+        (
+            {"object": "error", "message": "bad max_tokens", "type": "BadRequestError", "code": 400},
+            InvalidRequestError,
+            400,
+            None,
+            "BadRequestError",
+        ),
+        ({"error": {"message": "Overloaded", "status": 503}}, ProviderError, 503, None, None),
+    ],
+)
+def test_raise_for_error_chunk_classifies_the_payload(
+    chunk: dict[str, Any],
+    expected_class: type[AnyLLMError],
+    status_code: int | None,
+    code: str | None,
+    error_type: str | None,
+) -> None:
+    with pytest.raises(AnyLLMError) as raised:
+        raise_for_error_chunk(chunk)
+
+    assert type(raised.value) is expected_class
+    assert raised.value.status_code == status_code
+    assert raised.value.code == code
+    assert raised.value.error_type == error_type
+    assert raised.value.provider_name is None
+
+
+def test_raise_for_error_chunk_reads_a_string_error() -> None:
+    with pytest.raises(ProviderError, match=r"^Something went wrong$"):
+        raise_for_error_chunk({"error": "Something went wrong"})
+
+
+def test_raise_for_error_chunk_falls_back_to_a_default_message() -> None:
+    with pytest.raises(ProviderError) as raised:
+        raise_for_error_chunk({"error": {"code": "server_error", "message": ""}})
+
+    assert raised.value.message == "The provider reported an error during streaming"
+    assert raised.value.code == "server_error"
+
+
+def test_raise_for_error_chunk_treats_an_empty_error_mapping_as_an_error() -> None:
+    with pytest.raises(ProviderError) as raised:
+        raise_for_error_chunk({"error": {}})
+
+    assert raised.value.message == "The provider reported an error during streaming"
+    assert raised.value.status_code is None
+
+
+def test_raise_for_error_chunk_ignores_a_status_outside_the_error_range() -> None:
+    with pytest.raises(ProviderError) as raised:
+        raise_for_error_chunk({"error": {"message": "boom", "code": 200, "status": True}})
+
+    assert raised.value.status_code is None
+
+
+def test_raise_for_error_chunk_reads_an_sdk_model() -> None:
+    """The OpenAI SDK builds a chunk from any JSON object, keeping unknown fields as attributes."""
+    chunk = construct_type(
+        type_=OpenAIChatCompletionChunk, value={"object": "error", "message": "boom", "type": "server_error"}
+    )
+
+    with pytest.raises(ProviderError, match=r"^boom$"):
+        raise_for_error_chunk(chunk)
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        {"id": "c", "object": "chat.completion.chunk", "choices": [], "error": None},
+        {"id": "c", "object": "chat.completion.chunk", "choices": []},
+        {"id": "c", "object": "chat.completion.chunk", "choices": [], "error": ""},
+        OpenAIChatCompletionChunk.model_validate(
+            {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": []}
+        ),
+        MagicMock(),
+    ],
+)
+def test_raise_for_error_chunk_passes_a_completion_chunk(chunk: Any) -> None:
+    raise_for_error_chunk(chunk)

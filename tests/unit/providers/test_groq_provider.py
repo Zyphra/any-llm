@@ -1,5 +1,7 @@
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from pydantic import BaseModel
 
@@ -10,21 +12,200 @@ groq = pytest.importorskip("groq")
 
 
 @pytest.mark.asyncio
-async def test_stream_with_response_format_raises() -> None:
+async def test_stream_with_response_format_passes_to_completion_create() -> None:
+    pytest.importorskip("groq")
+    from groq.types.chat import ChatCompletionChunk as GroqChatCompletionChunk
+
+    from any_llm.providers.groq.groq import GroqProvider
+
+    response_format = {"type": "json_object"}
+    fake_chunk = GroqChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl-123",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": "openai/gpt-oss-20b",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": '{"ok": true}'},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+    )
+
+    async def _fake_stream() -> AsyncIterator[GroqChatCompletionChunk]:
+        yield fake_chunk
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        mock_client = Mock()
+        mock_client.chat.completions.create = AsyncMock(return_value=_fake_stream())
+        mocked_groq.return_value = mock_client
+
+        provider = GroqProvider(api_key="test-api-key")
+        result = await provider._acompletion(
+            CompletionParams(
+                model_id="openai/gpt-oss-20b",
+                messages=[{"role": "user", "content": "Hello"}],
+                stream=True,
+                response_format=response_format,
+            )
+        )
+        collected = [chunk async for chunk in result]  # type: ignore[union-attr]
+
+    assert len(collected) == 1
+    assert collected[0].choices[0].delta.content == '{"ok": true}'
+    mock_client.chat.completions.create.assert_awaited_once()
+    call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["stream"] is True
+    assert call_kwargs["response_format"] == response_format
+
+
+@pytest.mark.asyncio
+async def test_stream_with_response_format_basemodel() -> None:
+    pytest.importorskip("groq")
+    from groq.types.chat import ChatCompletionChunk as GroqChatCompletionChunk
+
+    from any_llm.providers.groq.groq import GroqProvider
+
+    class TestOutput(BaseModel):
+        foo: str
+
+    fake_chunk = GroqChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl-123",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": "openai/gpt-oss-20b",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": '{"foo": "bar"}'},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+    )
+
+    async def _fake_stream() -> AsyncIterator[GroqChatCompletionChunk]:
+        yield fake_chunk
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        mock_client = Mock()
+        mock_client.chat.completions.create = AsyncMock(return_value=_fake_stream())
+        mocked_groq.return_value = mock_client
+
+        provider = GroqProvider(api_key="test-api-key")
+        result = await provider._acompletion(
+            CompletionParams(
+                model_id="openai/gpt-oss-20b",
+                messages=[{"role": "user", "content": "Hello"}],
+                stream=True,
+                response_format=TestOutput,
+            )
+        )
+        collected = [chunk async for chunk in result]  # type: ignore[union-attr]
+
+    assert len(collected) == 1
+    assert collected[0].choices[0].delta.content == '{"foo": "bar"}'
+    mock_client.chat.completions.create.assert_awaited_once()
+    call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["stream"] is True
+    assert call_kwargs["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "TestOutput",
+            "schema": {
+                "properties": {"foo": {"title": "Foo", "type": "string"}},
+                "required": ["foo"],
+                "title": "TestOutput",
+                "type": "object",
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_structured_output_via_public_interface() -> None:
+    pytest.importorskip("groq")
+    from groq.types.chat import ChatCompletionChunk as GroqChatCompletionChunk
+
+    from any_llm.any_llm import AnyLLM
+
+    fake_chunk = GroqChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl-123",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": "openai/gpt-oss-20b",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": '{"verdict": "strong_signal"}'},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+    )
+
+    async def _fake_stream() -> AsyncIterator[GroqChatCompletionChunk]:
+        yield fake_chunk
+
+    schema = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "verdict",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {"verdict": {"type": "string"}},
+                "required": ["verdict"],
+            },
+        },
+    }
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        mock_client = Mock()
+        mock_client.chat.completions.create = AsyncMock(return_value=_fake_stream())
+        mocked_groq.return_value = mock_client
+
+        llm = AnyLLM.create("groq", api_key="test-api-key")
+        result = await llm.acompletion(
+            model="openai/gpt-oss-20b",
+            messages=[{"role": "user", "content": "Give a verdict"}],
+            response_format=schema,
+            stream=True,
+        )
+        collected = [chunk async for chunk in result]
+
+    assert len(collected) == 1
+    assert collected[0].choices[0].delta.content == '{"verdict": "strong_signal"}'
+    call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["stream"] is True
+    assert call_kwargs["response_format"] == schema
+
+
+@pytest.mark.asyncio
+async def test_stream_with_response_format_propagates_upstream_error() -> None:
     pytest.importorskip("groq")
     from any_llm.providers.groq.groq import GroqProvider
 
-    provider = GroqProvider(api_key="test-api-key")
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        mock_client = Mock()
+        mock_client.chat.completions.create = AsyncMock(side_effect=RuntimeError("Groq service error"))
+        mocked_groq.return_value = mock_client
 
-    with pytest.raises(UnsupportedParameterError, match="stream and response_format"):
-        await provider._acompletion(
-            CompletionParams(
-                model_id="model-id",
-                messages=[{"role": "user", "content": "Hello"}],
-                stream=True,
-                response_format={"type": "json_object"},
+        provider = GroqProvider(api_key="test-api-key")
+        with pytest.raises(RuntimeError, match="Groq service error"):
+            await provider._acompletion(
+                CompletionParams(
+                    model_id="openai/gpt-oss-20b",
+                    messages=[{"role": "user", "content": "Hello"}],
+                    stream=True,
+                    response_format={"type": "json_object"},
+                )
             )
-        )
 
 
 @pytest.mark.asyncio
@@ -646,3 +827,186 @@ async def test_replayed_reasoning_content_sent_as_reasoning(stream: bool) -> Non
 
         sent = mocked_groq.return_value.chat.completions.create.call_args[1]["messages"]
         assert sent[1] == {"role": "assistant", "content": None, "tool_calls": tool_calls, "reasoning": "need the tool"}
+
+
+def _mock_speech_client(mocked_groq: Mock, audio: bytes = b"RIFF-fake-wav") -> AsyncMock:
+    response = Mock()
+    response.read = AsyncMock(return_value=audio)
+    create = AsyncMock(return_value=response)
+    mocked_groq.return_value.audio.speech.create = create
+    return create
+
+
+@pytest.mark.asyncio
+async def test_speech_sends_model_input_voice_and_reads_bytes() -> None:
+    from any_llm.providers.groq.groq import GroqProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        create = _mock_speech_client(mocked_groq, audio=b"audio-bytes")
+        provider = GroqProvider(api_key="test-api-key")
+
+        result = await provider._aspeech(
+            AudioSpeechParams(model_id="canopylabs/orpheus-v1-english", input="Hello there", voice="troy")
+        )
+
+    assert result == b"audio-bytes"
+    create.assert_awaited_once_with(
+        model="canopylabs/orpheus-v1-english", input="Hello there", voice="troy", response_format="wav"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["flac", "mp3", "wav"])
+async def test_speech_forwards_supported_response_format(response_format: str) -> None:
+    from any_llm.providers.groq.groq import GroqProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        create = _mock_speech_client(mocked_groq)
+        provider = GroqProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(
+                model_id="canopylabs/orpheus-v1-english",
+                input="Hello",
+                voice="autumn",
+                response_format=response_format,  # type: ignore[arg-type]
+            )
+        )
+
+    assert create.call_args.kwargs["response_format"] == response_format
+
+
+@pytest.mark.asyncio
+async def test_speech_forwards_extra_kwargs_to_sdk() -> None:
+    from any_llm.providers.groq.groq import GroqProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        create = _mock_speech_client(mocked_groq)
+        provider = GroqProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(model_id="canopylabs/orpheus-v1-english", input="Hello", voice="autumn"),
+            sample_rate=24000,
+        )
+
+    assert create.call_args.kwargs["sample_rate"] == 24000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["opus", "aac", "pcm"])
+async def test_speech_rejects_formats_groq_does_not_offer(response_format: str) -> None:
+    from any_llm.providers.groq.groq import GroqProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        create = _mock_speech_client(mocked_groq)
+        provider = GroqProvider(api_key="test-api-key")
+
+        with pytest.raises(UnsupportedParameterError, match="response_format") as excinfo:
+            await provider._aspeech(
+                AudioSpeechParams(
+                    model_id="canopylabs/orpheus-v1-english",
+                    input="Hello",
+                    voice="autumn",
+                    response_format=response_format,  # type: ignore[arg-type]
+                )
+            )
+
+    assert response_format in str(excinfo.value)
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_speech_forwards_speed() -> None:
+    from any_llm.providers.groq.groq import GroqProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        create = _mock_speech_client(mocked_groq)
+        provider = GroqProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(model_id="canopylabs/orpheus-v1-english", input="Hello", voice="autumn", speed=1.5)
+        )
+
+    assert create.call_args.kwargs["speed"] == 1.5
+
+
+@pytest.mark.asyncio
+async def test_speech_rejects_instructions() -> None:
+    from any_llm.providers.groq.groq import GroqProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.groq.groq.AsyncGroq") as mocked_groq:
+        create = _mock_speech_client(mocked_groq)
+        provider = GroqProvider(api_key="test-api-key")
+
+        with pytest.raises(UnsupportedParameterError, match="instructions"):
+            await provider._aspeech(
+                AudioSpeechParams(
+                    model_id="canopylabs/orpheus-v1-english", input="Hello", voice="autumn", instructions="Speak slowly"
+                )
+            )
+
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_base", "env_base", "base_url", "expected_root"),
+    [
+        (None, None, None, "https://api.groq.com"),
+        (None, "https://api.groq.com", None, "https://api.groq.com"),
+        (None, "https://proxy.example", None, "https://proxy.example"),
+        (None, "https://proxy.example/openai/v1/", None, "https://proxy.example"),
+        ("https://proxy.example", None, None, "https://proxy.example"),
+        ("https://proxy.example/openai/v1", None, None, "https://proxy.example"),
+        ("https://proxy.example/openai/v1/", "https://env.example", None, "https://proxy.example"),
+        (None, None, "https://client.example", "https://client.example"),
+        (None, "https://env.example", "https://client.example", "https://client.example"),
+        ("https://api.example", "https://env.example", "https://client.example/openai/v1/", "https://client.example"),
+    ],
+)
+async def test_chat_and_responses_use_configured_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+    api_base: str | None,
+    env_base: str | None,
+    base_url: str | None,
+    expected_root: str,
+) -> None:
+    from any_llm.providers.groq.groq import GroqProvider
+
+    monkeypatch.delenv("GROQ_BASE_URL", raising=False)
+    if env_base is not None:
+        monkeypatch.setenv("GROQ_BASE_URL", env_base)
+
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/responses"):
+            return httpx.Response(200, json=_make_openai_response("hi").model_dump(mode="json"))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chat-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http_client:
+        provider = GroqProvider(api_key="test-api-key", api_base=api_base, http_client=http_client, base_url=base_url)
+        await provider.acompletion("test-model", [{"role": "user", "content": "hello"}])
+        await provider.aresponses("test-model", "hello")
+
+    assert [str(request.url) for request in requests] == [
+        f"{expected_root}/openai/v1/chat/completions",
+        f"{expected_root}/openai/v1/responses",
+    ]
+    assert all(request.headers["authorization"] == "Bearer test-api-key" for request in requests)

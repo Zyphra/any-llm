@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import sys
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 
 from any_llm.any_llm import AnyLLM
+from any_llm.exceptions import ProviderError
 from any_llm.utils.structured_output import is_structured_output_type
 
 MISSING_PACKAGES_ERROR: ImportError | None = None
@@ -94,7 +96,7 @@ class WatsonxProvider(AnyLLM):
     @override
     def _convert_completion_chunk_response(response: Any, **kwargs: Any) -> ChatCompletionChunk:
         """Convert Watsonx chunk response to OpenAI format."""
-        return _convert_streaming_chunk(response)
+        return _convert_streaming_chunk(response, chunk_id=kwargs.get("chunk_id"))
 
     @staticmethod
     @override
@@ -135,8 +137,26 @@ class WatsonxProvider(AnyLLM):
             messages=messages,
             params=kwargs,
         )
+        # A choice that started must get a finish_reason. One that has it stays finished, even if a
+        # later usage chunk repeats it without one; a stream that sent no choices ends normally.
+        started: set[int] = set()
+        finished: set[int] = set()
+        # One id for the whole stream: OpenAI clients group chunks by it, so a
+        # fresh id per chunk splits one reply into one message per token.
+        stream_id = f"chatcmpl-{uuid.uuid4()}"
         async for chunk in response_stream:
-            yield self._convert_completion_chunk_response(chunk)
+            converted = self._convert_completion_chunk_response(chunk, chunk_id=stream_id)
+            for choice in converted.choices:
+                started.add(choice.index)
+                if choice.finish_reason is not None:
+                    finished.add(choice.index)
+            yield converted
+        if unfinished := started - finished:
+            msg = (
+                "The stream ended before the provider sent a finish_reason for choice(s) "
+                f"{sorted(unfinished)}; the response is incomplete."
+            )
+            raise ProviderError(msg, provider_name=self.PROVIDER_NAME)
 
     @override
     async def _acompletion(

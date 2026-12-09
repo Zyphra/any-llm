@@ -1,7 +1,12 @@
 import base64
+import copy
 import json
+from collections.abc import AsyncGenerator, AsyncIterator
 from time import time
 from typing import Any, Literal, cast
+from uuid import uuid4
+
+from typing_extensions import override
 
 from any_llm.exceptions import InvalidRequestError, UnsupportedParameterError
 from any_llm.logging import logger
@@ -25,7 +30,9 @@ from any_llm.types.completion import (
     Reasoning,
     Usage,
 )
+from any_llm.utils.aio import aclose_quietly
 from any_llm.utils.structured_output import get_json_schema, is_structured_output_type
+from any_llm.utils.token_limit import resolve_output_token_limit
 
 INFERENCE_PARAMETERS = ["maxTokens", "temperature", "topP", "stopSequences"]
 
@@ -79,6 +86,396 @@ def _is_anthropic_model(model_id: str) -> bool:
     return "anthropic." in model_id
 
 
+def _is_gpt_oss_model(model_id: str) -> bool:
+    """Return True if the Bedrock model id refers to one of OpenAI's gpt-oss models, safeguard included."""
+    return "openai.gpt-oss" in model_id
+
+
+def _is_ergo_model(model_id: str) -> bool:
+    """Return True if the Bedrock model id refers to Amazon's Ergo models."""
+    return "amazon.ergo" in model_id
+
+
+def _is_llama_model(model_id: str) -> bool:
+    """Return True if the Bedrock model id refers to one of Meta's Llama models."""
+    return "meta.llama" in model_id
+
+
+def _client_side_stop_sequences(params: CompletionParams) -> list[str]:
+    """Return the stop sequences applied here rather than sent, which is all of them for Ergo.
+
+    Ergo refuses the Converse `stopSequences` field ("This model doesn't support the
+    stopSequences field"), so its answer is cut at the earliest one instead.
+    """
+    if not params.stop or not _is_ergo_model(params.model_id):
+        return []
+    stops = [params.stop] if isinstance(params.stop, str) else params.stop
+    return [stop for stop in stops if stop]
+
+
+def _earliest_stop(text: str, stops: list[str]) -> int | None:
+    """Return where the first of ``stops`` to occur in ``text`` begins, or None."""
+    positions = [index for stop in stops if (index := text.find(stop)) != -1]
+    return min(positions) if positions else None
+
+
+def _cut_at_stop_sequence(completion: ChatCompletion, stops: list[str]) -> ChatCompletion:
+    """Cut a completion's text at the earliest stop sequence, as the model would have stopped there.
+
+    Nothing the model said past that point is kept, tool calls included. Usage is left as
+    billed, since the model did generate those tokens.
+    """
+    choice = completion.choices[0]
+    content = choice.message.content
+    index = _earliest_stop(content, stops) if content else None
+    if index is None:
+        return completion
+    choice.message.content = content[:index] if content else content
+    choice.message.tool_calls = None
+    choice.finish_reason = "stop"
+    return completion
+
+
+def _undecided_tail(text: str, stops: list[str]) -> int:
+    """Return where the tail of ``text`` that could still grow into a stop sequence begins.
+
+    That is the earliest index whose remaining text is a proper prefix of some stop sequence,
+    or ``len(text)`` when no stop sequence could begin in the tail.
+    """
+    longest = max(len(stop) for stop in stops)
+    for start in range(max(0, len(text) - longest + 1), len(text)):
+        tail = text[start:]
+        if any(len(tail) < len(stop) and stop.startswith(tail) for stop in stops):
+            return start
+    return len(text)
+
+
+class _StopSequenceCutStream(AsyncIterator[ChatCompletionChunk]):
+    """The stream `_cut_stream_at_stop_sequence` returns.
+
+    ``aclose`` also closes the source, since closing an async generator that has not started
+    skips its ``finally``, and the source would then stay open.
+    """
+
+    def __init__(self, stream: AsyncIterator[ChatCompletionChunk], stops: list[str]) -> None:
+        self._source = stream
+        self._chunks = _cut_chunks_at_stop_sequence(stream, stops)
+
+    @override
+    def __aiter__(self) -> "_StopSequenceCutStream":
+        return self
+
+    @override
+    async def __anext__(self) -> ChatCompletionChunk:
+        return await anext(self._chunks)
+
+    async def aclose(self) -> None:
+        await self._chunks.aclose()
+        await aclose_quietly(self._source)
+
+
+def _cut_stream_at_stop_sequence(
+    stream: AsyncIterator[ChatCompletionChunk], stops: list[str]
+) -> _StopSequenceCutStream:
+    """Stream a completion cut at the earliest stop sequence, as `_cut_at_stop_sequence` cuts a whole one."""
+    return _StopSequenceCutStream(stream, stops)
+
+
+async def _cut_chunks_at_stop_sequence(
+    stream: AsyncIterator[ChatCompletionChunk], stops: list[str]
+) -> AsyncGenerator[ChatCompletionChunk]:
+    """Yield the chunks of `stream` cut at the earliest stop sequence.
+
+    Text that could still begin a stop sequence is held back until later text settles it, so a
+    sequence split across chunks is found, and a match is only taken once no earlier sequence
+    could still complete. Past a match nothing more is said, but the stream is read to its end
+    so its finish and usage chunks still arrive.
+    """
+    pending = ""
+    stopped = False
+    try:
+        async for chunk in stream:
+            if not chunk.choices:
+                yield chunk
+                continue
+            choice = chunk.choices[0]
+            delta = choice.delta
+            if stopped:
+                delta.content = None
+                delta.tool_calls = None
+                delta.reasoning = None
+                if choice.finish_reason is not None:
+                    choice.finish_reason = "stop"
+                if choice.finish_reason is not None or chunk.usage is not None:
+                    yield chunk
+                continue
+            pending += delta.content or ""
+            # The text is over once a tool call starts or the choice finishes, so nothing held can grow.
+            text_over = bool(delta.tool_calls) or choice.finish_reason is not None
+            match = _earliest_stop(pending, stops)
+            settled = len(pending) if text_over else _undecided_tail(pending, stops)
+            if match is not None and match <= settled:
+                delta.content = pending[:match] or None
+                delta.tool_calls = None
+                pending = ""
+                stopped = True
+                if choice.finish_reason is not None:
+                    choice.finish_reason = "stop"
+                yield chunk
+                continue
+            delta.content = pending[:settled] or None
+            pending = pending[settled:]
+            yield chunk
+    finally:
+        await aclose_quietly(stream)
+
+
+# The model families Bedrock prices prompt-cache reads and writes for. A cachePoint is sent only to
+# these, since a Claude Code client marks every request and most Bedrock models do not cache.
+_PROMPT_CACHING_MODEL_FAMILIES = ("anthropic.", "amazon.nova", "amazon.ergo")
+
+# Bedrock refuses a request with more cache checkpoints than this.
+_MAX_CACHE_POINTS = 4
+
+
+def _supports_prompt_caching(model_id: str) -> bool:
+    """Return True if the Bedrock model id belongs to a family that takes Converse cachePoint blocks."""
+    return any(family in model_id for family in _PROMPT_CACHING_MODEL_FAMILIES)
+
+
+def _cache_point(message: dict[str, Any], *, ttl: bool) -> dict[str, Any] | None:
+    """Return the cachePoint block for a message carrying a `cache_control` breakpoint, or None.
+
+    A breakpoint sits on the message, in the `extra_content` side-channel the Messages bridge
+    fills, or on one of its content parts. With ``ttl``, the longest TTL any of them asks for is
+    carried; without it the checkpoint takes the model's own TTL (Nova documents only five
+    minutes, Ergo thirty), since a TTL the model does not support may be refused.
+    """
+    marks: list[Any] = [message.get("cache_control")]
+    extra_content = message.get("extra_content")
+    if isinstance(extra_content, dict):
+        marks.append(extra_content.get("cache_control"))
+    content = message.get("content")
+    if isinstance(content, list):
+        marks.extend(part.get("cache_control") for part in content if isinstance(part, dict))
+    ttls = {mark.get("ttl") for mark in marks if isinstance(mark, dict) and mark.get("type") == "ephemeral"}
+    if not ttls:
+        return None
+    cache_point: dict[str, Any] = {"type": "default"}
+    if ttl and "1h" in ttls:
+        cache_point["ttl"] = "1h"
+    elif ttl and "5m" in ttls:
+        cache_point["ttl"] = "5m"
+    return {"cachePoint": cache_point}
+
+
+def _drop_cache_points_not_after_user_text(messages: list[dict[str, Any]]) -> None:
+    """Remove the cachePoint blocks that do not directly follow text in a user message.
+
+    Ergo refuses a cachePoint on an assistant message ("This model doesn't support the cachePoint
+    field for assistant messages") and one after a tool result ("Cache point cannot be inserted
+    after the preceding content block for this model"), which a Claude Code client marks on every
+    turn. Dropping the breakpoint caches a shorter prefix instead of failing the request.
+    """
+    for message in messages:
+        kept: list[dict[str, Any]] = []
+        for block in message["content"]:
+            if "cachePoint" in block and (message["role"] != "user" or not kept or "text" not in kept[-1]):
+                continue
+            kept.append(block)
+        message["content"][:] = kept
+
+
+def _settle_cache_points(system: list[dict[str, Any]], messages: list[dict[str, Any]]) -> None:
+    """Make the cachePoint blocks a request Bedrock accepts.
+
+    Past Bedrock's limit the earliest are dropped, since a later one caches a longer prefix. Bedrock
+    also refuses a 1h checkpoint after a shorter one, which hoisting a system message can produce,
+    so such a checkpoint falls back to the default TTL.
+    """
+    contents = [system, *(message["content"] for message in messages)]
+    excess = sum("cachePoint" in block for content in contents for block in content) - _MAX_CACHE_POINTS
+    seen_shorter = False
+    for content in contents:
+        kept = []
+        for block in content:
+            if "cachePoint" not in block:
+                kept.append(block)
+            elif excess > 0:
+                excess -= 1
+            else:
+                if block["cachePoint"].get("ttl") != "1h":
+                    seen_shorter = True
+                elif seen_shorter:
+                    del block["cachePoint"]["ttl"]
+                kept.append(block)
+        content[:] = kept
+
+
+def _reject_json_constant(constant: str) -> Any:
+    """Refuse ``NaN`` and ``Infinity``, which Python's decoder accepts and JSON does not."""
+    msg = f"{constant} is not JSON"
+    raise ValueError(msg)
+
+
+def _recover_text_tool_call(completion: ChatCompletion, tool_names: set[str]) -> ChatCompletion:
+    """Turn an answer that is only a JSON call to a declared tool into that tool call.
+
+    Llama on Converse sometimes writes the call in its own JSON format,
+    ``{"type": "function", "name": ..., "parameters": {...}}``, as its whole text, which
+    Converse returns as a text block ending the turn rather than as a ``toolUse`` block.
+    Any other text, including JSON that names no declared tool, is left as the answer.
+    """
+    choice = completion.choices[0]
+    message = choice.message
+    if choice.finish_reason != "stop" or message.tool_calls or not message.content:
+        return completion
+    try:
+        call = json.loads(message.content, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return completion
+    if (
+        not isinstance(call, dict)
+        or not set(call) <= {"type", "name", "parameters"}
+        or call.get("type", "function") != "function"
+        or not isinstance(call.get("name"), str)
+        or call["name"] not in tool_names
+        or not isinstance(call.get("parameters"), dict)
+    ):
+        return completion
+    try:
+        # A number too large for a float decodes as inf, which is not JSON either.
+        arguments = json.dumps(call["parameters"], allow_nan=False)
+    except ValueError:
+        return completion
+    message.tool_calls = [
+        ChatCompletionMessageFunctionToolCall(
+            id=f"call_{uuid4().hex}",
+            type="function",
+            function=Function(name=call["name"], arguments=arguments),
+        )
+    ]
+    message.content = None
+    choice.finish_reason = "tool_calls"
+    return completion
+
+
+# gpt-oss takes OpenAI's own `reasoning_effort` field, which Converse forwards from
+# `additionalModelRequestFields`. https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-openai.html
+_GPT_OSS_REASONING_EFFORTS = ("low", "medium", "high")
+
+# Ergo takes `reasoning.effort` in the same place. It refuses "none", so an effort that
+# disables reasoning is left out rather than sent.
+# https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+_ERGO_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _response_format_schema(response_format: dict[str, Any] | type, provider_name: str) -> dict[str, Any]:
+    """Return the JSON schema ``response_format`` names, refusing the shapes Bedrock cannot carry."""
+    if is_structured_output_type(response_format):
+        return get_json_schema(response_format)
+    if not isinstance(response_format, dict):
+        msg = f"Unsupported response_format: {response_format}"
+        raise ValueError(msg)
+    if response_format.get("type") == "json_schema":
+        json_schema = response_format.get("json_schema")
+        if not isinstance(json_schema, dict) or not isinstance(json_schema.get("schema"), dict):
+            msg = "response_format with type 'json_schema' must include a dict-valued 'json_schema.schema'"
+            raise ValueError(msg)
+        return cast("dict[str, Any]", json_schema["schema"])
+    if response_format.get("type") == "json_object":
+        msg = "response_format with type 'json_object'"
+        raise UnsupportedParameterError(
+            msg,
+            provider_name,
+            "Use a Pydantic model or json_schema format instead.",
+        )
+    msg = f"Unsupported response_format type: {response_format.get('type')}"
+    raise ValueError(msg)
+
+
+def _is_object_schema(node: dict[str, Any]) -> bool:
+    """Return True if ``node`` is the schema of an object, however it spells the type."""
+    declared = node.get("type")
+    if declared == "object" or (isinstance(declared, list) and "object" in declared):
+        return True
+    return "properties" in node or "additionalProperties" in node
+
+
+# The keywords whose value is a schema, grouped by the shape of that value. The walk follows
+# these rather than every dictionary, since the maps that hold subschemas are not schemas
+# themselves: a field named ``properties`` or ``additionalProperties`` would otherwise be read
+# as the keyword it is named after, and a ``default`` or ``examples`` value would be rewritten.
+_SCHEMA_MAP_KEYWORDS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SCHEMA_KEYWORDS = (
+    "items",
+    "additionalItems",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+_SCHEMA_LIST_KEYWORDS = ("allOf", "anyOf", "oneOf", "prefixItems")
+
+
+def _require_closed_objects(schema: dict[str, Any], provider_name: str) -> None:
+    """Set ``additionalProperties: false`` on every object schema in ``schema``, in place.
+
+    Converse answers a native structured-output schema with a 400 when any object omits the
+    keyword, and it accepts no other value, so a schema that maps keys to a value schema (a
+    ``dict`` field, or ``extra="allow"``) has no native form to send and is refused here.
+    """
+    if _is_object_schema(schema):
+        additional = schema.get("additionalProperties", False)
+        if additional is not False:
+            msg = "response_format schema with additionalProperties other than false"
+            raise UnsupportedParameterError(
+                msg,
+                provider_name,
+                "Bedrock structured output requires additionalProperties: false on every object, so a "
+                "map-shaped schema cannot be sent. Name the fields instead of mapping keys to a schema.",
+            )
+        schema["additionalProperties"] = False
+
+    for keyword in _SCHEMA_MAP_KEYWORDS:
+        subschemas = schema.get(keyword)
+        if isinstance(subschemas, dict):
+            for subschema in subschemas.values():
+                if isinstance(subschema, dict):
+                    _require_closed_objects(subschema, provider_name)
+    for keyword in _SCHEMA_KEYWORDS:
+        subschema = schema.get(keyword)
+        if isinstance(subschema, dict):
+            _require_closed_objects(subschema, provider_name)
+        elif isinstance(subschema, list):
+            # Draft-07 spells tuple validation as a list under `items`.
+            for item in subschema:
+                if isinstance(item, dict):
+                    _require_closed_objects(item, provider_name)
+    for keyword in _SCHEMA_LIST_KEYWORDS:
+        subschemas = schema.get(keyword)
+        if isinstance(subschemas, list):
+            for subschema in subschemas:
+                if isinstance(subschema, dict):
+                    _require_closed_objects(subschema, provider_name)
+
+
+def _native_structured_output_schema(response_format: dict[str, Any] | type, provider_name: str) -> dict[str, Any]:
+    """Return the schema in the shape Converse's native structured output validates.
+
+    The walk works on a copy: the forced-tool emulation sends the caller's schema unchanged,
+    and a caller's own dict is theirs to keep.
+    https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html
+    """
+    schema = copy.deepcopy(_response_format_schema(response_format, provider_name))
+    _require_closed_objects(schema, provider_name)
+    return schema
+
+
 def _convert_response_format_to_tool_spec(response_format: dict[str, Any] | type, provider_name: str) -> dict[str, Any]:
     """Convert an any-llm response_format into a synthetic Bedrock toolSpec.
 
@@ -86,36 +483,34 @@ def _convert_response_format_to_tool_spec(response_format: dict[str, Any] | type
     support forcing a single tool call. Wrapping the requested JSON schema as a
     tool's input schema lets us emulate `response_format` via `toolChoice`.
     """
-    if is_structured_output_type(response_format):
-        schema = get_json_schema(response_format)
-    elif isinstance(response_format, dict):
-        if response_format.get("type") == "json_schema":
-            json_schema = response_format.get("json_schema")
-            if not isinstance(json_schema, dict) or not isinstance(json_schema.get("schema"), dict):
-                msg = "response_format with type 'json_schema' must include a dict-valued 'json_schema.schema'"
-                raise ValueError(msg)
-            schema = json_schema["schema"]
-        elif response_format.get("type") == "json_object":
-            msg = "response_format with type 'json_object'"
-            raise UnsupportedParameterError(
-                msg,
-                provider_name,
-                "Use a Pydantic model or json_schema format instead.",
-            )
-        else:
-            msg = f"Unsupported response_format type: {response_format.get('type')}"
-            raise ValueError(msg)
-    else:
-        msg = f"Unsupported response_format: {response_format}"
-        raise ValueError(msg)
-
     return {
         "toolSpec": {
             "name": _STRUCTURED_OUTPUT_TOOL_NAME,
             "description": "Provide the response matching the required schema.",
-            "inputSchema": {"json": schema},
+            "inputSchema": {"json": _response_format_schema(response_format, provider_name)},
         }
     }
+
+
+def _convert_response_format_to_output_config(
+    response_format: dict[str, Any] | type, provider_name: str
+) -> dict[str, Any]:
+    """Convert an any-llm response_format into Converse's native structured-output `outputConfig`.
+
+    Ergo validates the schema itself, so the format travels here rather than as a forced
+    tool call, and Converse takes the schema as a JSON string.
+    https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html
+    """
+    json_schema: dict[str, Any] = {
+        "schema": json.dumps(_native_structured_output_schema(response_format, provider_name)),
+        "name": "structured_output",
+    }
+    if isinstance(response_format, dict) and isinstance(response_format.get("json_schema"), dict):
+        named = response_format["json_schema"]
+        json_schema["name"] = named.get("name") or json_schema["name"]
+        if named.get("description"):
+            json_schema["description"] = named["description"]
+    return {"textFormat": {"type": "json_schema", "structure": {"jsonSchema": json_schema}}}
 
 
 def _check_no_reserved_tool_name_collision(tools: list[dict[str, Any]] | None) -> None:
@@ -145,9 +540,37 @@ def _build_tool_config(params: CompletionParams) -> dict[str, Any] | None:
     """
     _check_no_reserved_tool_name_collision(params.tools)
 
-    if params.response_format is None:
-        return _convert_tool_spec(params.tools, params.tool_choice) if params.tools else None
+    if params.response_format is None or _is_ergo_model(params.model_id):
+        # Ergo carries a format in `outputConfig` (see `_convert_response_format_to_output_config`),
+        # so it keeps its own tools instead of forcing the structured-output one.
+        if params.tool_choice == "none":
+            # Converse has no "none" choice, so the tools are withheld; `_replayed_tool_config`
+            # still declares the ones the history called, which Converse requires.
+            return None
+        tool_config = _convert_tool_spec(params.tools or [], params.tool_choice)
+        if (
+            "toolChoice" in tool_config
+            and params.reasoning_effort is not None
+            and params.reasoning_effort not in ("auto", "none")
+            and not _is_gpt_oss_model(params.model_id)
+            and not _is_ergo_model(params.model_id)
+        ):
+            msg = "tool_choice with reasoning_effort"
+            raise UnsupportedParameterError(
+                msg,
+                "bedrock",
+                "Claude rejects forced tool use with manual extended thinking. Use tool_choice='auto' "
+                "or disable reasoning_effort to force a tool.",
+            )
+        return tool_config if params.tools else None
 
+    if _is_gpt_oss_model(params.model_id):
+        # Converse accepts `outputConfig` for gpt-oss but does not hold the model to the schema:
+        # live runs answered prose before the JSON ("2+2 equals {...}") or stopped mid-object.
+        msg = "response_format"
+        raise UnsupportedParameterError(
+            msg, "bedrock", "Bedrock does not constrain gpt-oss output to a schema, so the answer may not be JSON."
+        )
     if not _is_anthropic_model(params.model_id):
         msg = "response_format"
         raise UnsupportedParameterError(
@@ -176,9 +599,28 @@ def _build_tool_config(params: CompletionParams) -> dict[str, Any] | None:
             "thinking is enabled. Drop reasoning_effort (or set it to 'none') to use response_format.",
         )
 
-    tool_config = _convert_tool_spec(params.tools, params.tool_choice) if params.tools else {"tools": []}
+    tool_config = _convert_tool_spec(params.tools, None) if params.tools else {"tools": []}
     tool_config["tools"].append(_convert_response_format_to_tool_spec(params.response_format, "bedrock"))
-    tool_config["toolChoice"] = {"tool": {"name": _STRUCTURED_OUTPUT_TOOL_NAME}}
+    forced_choice = {"tool": {"name": _STRUCTURED_OUTPUT_TOOL_NAME}}
+    if params.tool_choice == "none":
+        msg = "tool_choice='none' with response_format"
+        raise UnsupportedParameterError(
+            msg,
+            "bedrock",
+            "response_format is emulated via a forced tool call, which tool_choice='none' forbids.",
+        )
+    requested_choice = _convert_tool_choice(
+        params.tool_choice, {tool["toolSpec"]["name"] for tool in tool_config["tools"]}
+    )
+    if requested_choice is not None and requested_choice not in ({"any": {}}, forced_choice):
+        msg = "tool_choice with response_format"
+        raise UnsupportedParameterError(
+            msg,
+            "bedrock",
+            "response_format requires the reserved structured-output tool. Drop the named tool_choice "
+            "or omit response_format to force a different tool.",
+        )
+    tool_config["toolChoice"] = forced_choice
     return tool_config
 
 
@@ -194,7 +636,19 @@ def _convert_params(params: CompletionParams, kwargs: dict[str, Any]) -> dict[st
     # An ARN (application inference profile, provisioned throughput, custom or imported model)
     # may front a Claude model without naming it, so it keeps the Claude shape rather than being refused.
     opaque_arn = params.model_id.startswith("arn:")
-    if reasoning_enabled and not _is_anthropic_model(params.model_id) and not opaque_arn:
+    gpt_oss = _is_gpt_oss_model(params.model_id)
+    ergo = _is_ergo_model(params.model_id)
+    if reasoning_enabled and gpt_oss and params.reasoning_effort not in _GPT_OSS_REASONING_EFFORTS:
+        msg = f"reasoning_effort '{params.reasoning_effort}'"
+        raise UnsupportedParameterError(
+            msg, "bedrock", f"gpt-oss on Bedrock takes one of: {', '.join(_GPT_OSS_REASONING_EFFORTS)}."
+        )
+    if reasoning_enabled and ergo and params.reasoning_effort not in _ERGO_REASONING_EFFORTS:
+        msg = f"reasoning_effort '{params.reasoning_effort}'"
+        raise UnsupportedParameterError(
+            msg, "bedrock", f"Amazon Ergo on Bedrock takes one of: {', '.join(_ERGO_REASONING_EFFORTS)}."
+        )
+    if reasoning_enabled and not (gpt_oss or ergo) and not _is_anthropic_model(params.model_id) and not opaque_arn:
         # `reasoning_config` with `budget_tokens` is Claude's extended thinking; other model
         # families on Bedrock each take their own reasoning field, and reject this object.
         msg = "reasoning_effort"
@@ -206,19 +660,40 @@ def _convert_params(params: CompletionParams, kwargs: dict[str, Any]) -> dict[st
         )
 
     inference_config: dict[str, Any] = {}
-    if params.max_tokens:
-        inference_config["maxTokens"] = params.max_tokens
+    max_tokens = resolve_output_token_limit(params)
+    if max_tokens:
+        inference_config["maxTokens"] = max_tokens
     if params.temperature is not None:
         inference_config["temperature"] = params.temperature
     if params.top_p is not None:
         inference_config["topP"] = params.top_p
-    if params.stop:
-        inference_config["stopSequences"] = params.stop
+    if params.stop and not ergo:
+        inference_config["stopSequences"] = [params.stop] if isinstance(params.stop, str) else params.stop
 
     if inference_config:
         result_kwargs["inferenceConfig"] = inference_config
 
-    if reasoning_enabled:
+    if params.response_format is not None and ergo:
+        result_kwargs["outputConfig"] = _convert_response_format_to_output_config(params.response_format, "bedrock")
+
+    if reasoning_enabled and gpt_oss:
+        result_kwargs["additionalModelRequestFields"] = {
+            **result_kwargs.get("additionalModelRequestFields", {}),
+            "reasoning_effort": params.reasoning_effort,
+        }
+    elif reasoning_enabled and ergo:
+        ergo_fields: dict[str, Any] = result_kwargs.get("additionalModelRequestFields", {})
+        caller_reasoning = ergo_fields.get("reasoning")
+        caller_reasoning = caller_reasoning if isinstance(caller_reasoning, dict) else {}
+        # Ergo reasons by default and hands the reasoning back encrypted as `redactedContent`
+        # unless a summary is asked for. AWS documents `reasoning.summary` for its OpenAI-shaped
+        # models rather than for Ergo, so the default is set here instead of left to callers.
+        # The caller's own keys, `summary` included, survive; the `reasoning_effort` parameter
+        # wins on `effort`, since it is the documented way to set that level.
+        merged_reasoning: dict[str, Any] = {**caller_reasoning, "effort": params.reasoning_effort}
+        merged_reasoning.setdefault("summary", "auto")
+        result_kwargs["additionalModelRequestFields"] = {**ergo_fields, "reasoning": merged_reasoning}
+    elif reasoning_enabled:
         additional_fields: dict[str, Any] = result_kwargs.get("additionalModelRequestFields", {})
         reasoning_config: dict[str, Any] = {"type": "enabled"}
         if params.reasoning_effort in REASONING_EFFORT_TO_THINKING_BUDGETS:
@@ -226,7 +701,12 @@ def _convert_params(params: CompletionParams, kwargs: dict[str, Any]) -> dict[st
         additional_fields["reasoning_config"] = reasoning_config
         result_kwargs["additionalModelRequestFields"] = additional_fields
 
-    system_message, formatted_messages = _convert_messages(params.messages)
+    system_message, formatted_messages = _convert_messages(
+        params.messages,
+        cache_points=_supports_prompt_caching(params.model_id),
+        cache_ttl=_is_anthropic_model(params.model_id),
+        text_only_cache_points=ergo,
+    )
     result_kwargs["messages"] = formatted_messages
     if "toolConfig" not in result_kwargs:
         replayed_tool_config = _replayed_tool_config(formatted_messages)
@@ -256,8 +736,42 @@ def _replayed_tool_config(messages: list[dict[str, Any]]) -> dict[str, Any] | No
     return _convert_tool_spec([{"type": "function", "function": {"name": name}} for name in names], tool_choice=None)
 
 
+def _convert_tool_choice(tool_choice: str | dict[str, Any] | None, tool_names: set[str]) -> dict[str, Any] | None:
+    """Translate an OpenAI `tool_choice` to a Converse `toolChoice`, or None for automatic selection.
+
+    `"none"` has no Converse equivalent and is handled by the caller. AWS validates
+    which native choice modes a given model supports.
+    """
+    if tool_choice is None or tool_choice == "auto":
+        return None
+    if tool_choice == "required":
+        if not tool_names:
+            msg = "tool_choice='required' requires at least one tool."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        return {"any": {}}
+    if isinstance(tool_choice, dict):
+        function = tool_choice.get("function")
+        if (
+            set(tool_choice) != {"type", "function"}
+            or tool_choice.get("type") != "function"
+            or not isinstance(function, dict)
+            or set(function) != {"name"}
+            or not isinstance(function["name"], str)
+            or not function["name"]
+        ):
+            msg = "tool_choice must be a function choice containing only a nonempty function name."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        name = function["name"]
+        if name not in tool_names:
+            msg = f"tool_choice names '{name}', which is not present in tools."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        return {"tool": {"name": name}}
+    msg = "tool_choice"
+    raise UnsupportedParameterError(msg, "bedrock", "Use 'auto', 'none', 'required', or a named function choice.")
+
+
 def _convert_tool_spec(tools: list[dict[str, Any]], tool_choice: str | dict[str, Any] | None) -> dict[str, Any]:
-    """Convert tool specifications to Bedrock format."""
+    """Convert tool specifications and supported explicit choices to Bedrock format."""
     tool_config: dict[str, Any] = {
         "tools": [
             {
@@ -270,9 +784,9 @@ def _convert_tool_spec(tools: list[dict[str, Any]], tool_choice: str | dict[str,
             for tool in tools
         ]
     }
-    if tool_choice:
-        if tool_choice == "required":
-            tool_config["toolChoice"] = {"any": {}}
+    converted_choice = _convert_tool_choice(tool_choice, {tool["function"]["name"] for tool in tools})
+    if converted_choice is not None:
+        tool_config["toolChoice"] = converted_choice
     return tool_config
 
 
@@ -346,18 +860,55 @@ def _convert_images_for_bedrock(content: list[dict[str, Any]]) -> list[dict[str,
     return converted_content
 
 
-def _convert_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _convert_system_content(content: Any) -> list[dict[str, Any]]:
+    """Convert a system message's string or text parts into Bedrock system text blocks."""
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list) or not content:
+        msg = "System message content must be a nonempty string or a nonempty list of text parts."
+        raise InvalidRequestError(msg, provider_name="bedrock")
+
+    result = []
+    for block in content:
+        if not isinstance(block, dict):
+            msg = "System message content parts must be text objects."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        if block.get("type") != "text":
+            msg = "system content"
+            raise UnsupportedParameterError(msg, "bedrock", "Converse system messages only accept text parts.")
+        text = block.get("text")
+        # Bedrock's SystemContentBlock.text has a minimum length of 1.
+        if not isinstance(text, str) or not text:
+            msg = "System message content text must be a nonempty string."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        result.append({"text": text})
+    return result
+
+
+def _convert_messages(
+    messages: list[dict[str, Any]],
+    *,
+    cache_points: bool = False,
+    cache_ttl: bool = False,
+    text_only_cache_points: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Convert messages to AWS Bedrock format.
 
     Bedrock requires that consecutive tool results are merged into a single user message.
     This is necessary because Bedrock expects all toolResult blocks that correspond to
     tool calls from a single assistant message to be grouped together. Consecutive user
     messages are merged for the same reason: Bedrock rejects two user turns in a row.
+
+    Every system message, wherever it appears, is hoisted into the system prompt in order,
+    since Converse has no system role inside the conversation.
+
+    With ``cache_points``, a message carrying a ``cache_control`` breakpoint is followed by a
+    cachePoint block, which caches the prompt up to the end of that message. Only with
+    ``cache_ttl`` does that block carry the TTL the breakpoint asked for. With
+    ``text_only_cache_points``, a conversation cachePoint survives only directly after text in a
+    user message (see `_drop_cache_points_not_after_user_text`).
     """
-    system_message = []
-    if messages and messages[0]["role"] == "system":
-        system_message = [{"text": messages[0]["content"]}]
-        messages = messages[1:]
+    system_message: list[dict[str, Any]] = []
 
     formatted_messages: list[dict[str, Any]] = []
     pending_tool_results: list[dict[str, Any]] = []
@@ -369,17 +920,23 @@ def _convert_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
             pending_tool_results.clear()
 
     for message in messages:
+        cache_point = _cache_point(message, ttl=cache_ttl) if cache_points else None
         if message["role"] == "system":
-            continue
-
-        if message["role"] == "tool":
+            system_message.extend(_convert_system_content(message.get("content")))
+            if cache_point:
+                system_message.append(cache_point)
+        elif message["role"] == "tool":
             tool_result_content = _convert_tool_result_content(message)
             if tool_result_content:
                 pending_tool_results.append(tool_result_content)
+                if cache_point:
+                    pending_tool_results.append(cache_point)
         elif message["role"] == "assistant":
             flush_tool_results()
             bedrock_message = _convert_assistant(message)
             if bedrock_message:
+                if cache_point:
+                    bedrock_message["content"].append(cache_point)
                 formatted_messages.append(bedrock_message)
         else:  # user messages
             flush_tool_results()
@@ -390,6 +947,8 @@ def _convert_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
             else:
                 # Simple text content
                 converted_content = [{"text": content}]
+            if cache_point:
+                converted_content.append(cache_point)
             # Bedrock requires alternating roles, so a user turn landing straight after another
             # one extends it instead of starting a second. Reachable whenever a user message
             # follows a tool-result flush, as it does for an attachment carried out of a tool
@@ -407,6 +966,10 @@ def _convert_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
     # Flush any remaining tool results at the end
     flush_tool_results()
 
+    if cache_points:
+        if text_only_cache_points:
+            _drop_cache_points_not_after_user_text(formatted_messages)
+        _settle_cache_points(system_message, formatted_messages)
     return system_message, formatted_messages
 
 
@@ -424,13 +987,57 @@ def _convert_tool_result_content(message: dict[str, Any]) -> dict[str, Any] | No
         msg = "Tool result message must include tool_call_id"
         raise RuntimeError(msg)
 
-    try:
-        content_json = json.loads(message["content"])
-        content = [{"json": content_json}]
-    except json.JSONDecodeError:
-        content = [{"text": message["content"]}]
+    if isinstance(message["content"], list):
+        content = _convert_images_for_bedrock(message["content"])
+    else:
+        try:
+            content_json = json.loads(message["content"])
+        except json.JSONDecodeError:
+            content_json = None
+        # A json block holds an object only; Converse refuses an array, a string or a number there.
+        content = [{"json": content_json}] if isinstance(content_json, dict) else [{"text": message["content"]}]
 
     return {"toolResult": {"toolUseId": tool_call_id, "content": content}}
+
+
+def _convert_assistant_content(content: Any) -> list[dict[str, Any]]:
+    """Convert an assistant message's string or content parts into Bedrock text blocks.
+
+    OpenAI lets assistant content be a list of ``text`` and ``refusal`` parts instead of a string.
+    A refusal is what the model said, so it is replayed as text. Empty text is left out, since
+    Converse refuses a blank text block. A shape that cannot be replayed is refused rather than
+    dropped: the turn would leave the prompt without a word, and the user turns around it merge.
+
+    Raises:
+        InvalidRequestError: If the content is neither a string nor a list of parts, or a part's
+            text is not a string.
+        UnsupportedParameterError: If a part is neither text nor refusal.
+    """
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"text": content}] if content else []
+    if not isinstance(content, list):
+        msg = "Assistant message content must be a string or a list of text and refusal parts."
+        raise InvalidRequestError(msg, provider_name="bedrock")
+
+    blocks = []
+    for part in content:
+        if not isinstance(part, dict):
+            msg = "Assistant message content parts must be text or refusal objects."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        part_type = part.get("type")
+        if part_type not in ("text", "refusal"):
+            msg = "assistant content"
+            raise UnsupportedParameterError(msg, "bedrock", "Assistant messages only accept text and refusal parts.")
+        text = part.get(part_type)
+        if not isinstance(text, str):
+            msg = f"Assistant message {part_type} content must be a string."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        # Bedrock's ContentBlock.text has a minimum length of 1.
+        if text:
+            blocks.append({"text": text})
+    return blocks
 
 
 def _convert_assistant(message: dict[str, Any]) -> dict[str, Any] | None:
@@ -438,10 +1045,16 @@ def _convert_assistant(message: dict[str, Any]) -> dict[str, Any] | None:
     if message["role"] != "assistant":
         return None
 
-    content = []
+    content = _convert_assistant_content(message.get("content"))
 
-    if message.get("content"):
-        content.append({"text": message["content"]})
+    # Chat Completions carries a refusal in its own field, beside the refusal parts the list form holds.
+    refusal = message.get("refusal")
+    if refusal is not None:
+        if not isinstance(refusal, str):
+            msg = "Assistant message refusal must be a string."
+            raise InvalidRequestError(msg, provider_name="bedrock")
+        if refusal:
+            content.append({"text": refusal})
 
     if message.get("tool_calls"):
         for tool_call in message["tool_calls"]:
@@ -492,8 +1105,15 @@ def _extract_usage(usage_data: dict[str, Any]) -> CompletionUsage:
     )
 
 
+def _response_id(response: dict[str, Any]) -> str:
+    """Return the id of a Converse response, whose body carries none: AWS's request id, as Pegasus uses."""
+    return response.get("ResponseMetadata", {}).get("RequestId") or f"chatcmpl-{uuid4().hex}"
+
+
 def _convert_response(response: dict[str, Any]) -> ChatCompletion:
     """Convert AWS Bedrock response to OpenAI format directly."""
+    response_id = _response_id(response)
+    created = int(time())
     choices_out: list[Choice] = []
     usage: CompletionUsage | None = None
 
@@ -543,9 +1163,9 @@ def _convert_response(response: dict[str, Any]) -> ChatCompletion:
             usage = _extract_usage(response["usage"])
 
         return ChatCompletion(
-            id=response.get("id", ""),
+            id=response_id,
             model=response.get("model", ""),
-            created=response.get("created", 0),
+            created=created,
             object="chat.completion",
             choices=choices_out,
             usage=usage,
@@ -577,9 +1197,9 @@ def _convert_response(response: dict[str, Any]) -> ChatCompletion:
             usage = _extract_usage(response["usage"])
 
         return ChatCompletion(
-            id=response.get("id", ""),
+            id=response_id,
             model=response.get("model", ""),
-            created=response.get("created", 0),
+            created=created,
             object="chat.completion",
             choices=choices_out,
             usage=usage,
@@ -607,9 +1227,9 @@ def _convert_response(response: dict[str, Any]) -> ChatCompletion:
         usage = _extract_usage(response["usage"])
 
     return ChatCompletion(
-        id=response.get("id", ""),
+        id=response_id,
         model=response.get("model", ""),
-        created=response.get("created", 0),
+        created=created,
         object="chat.completion",
         choices=choices_out,
         usage=usage,
@@ -617,7 +1237,11 @@ def _convert_response(response: dict[str, Any]) -> ChatCompletion:
 
 
 def _create_openai_chunk_from_aws_chunk(
-    chunk: dict[str, Any], model: str, tool_index_map: dict[int, int] | None = None
+    chunk: dict[str, Any],
+    model: str,
+    tool_index_map: dict[int, int] | None = None,
+    response_id: str | None = None,
+    created: int | None = None,
 ) -> ChatCompletionChunk | None:
     """Create an OpenAI ChatCompletionChunk from an AWS Bedrock chunk.
 
@@ -626,7 +1250,13 @@ def _create_openai_chunk_from_aws_chunk(
         model: The model identifier
         tool_index_map: Optional mapping from contentBlockIndex to tool call index (0-based).
                        This should be passed in and maintained by the caller for multi-turn streaming.
+        response_id: The id every chunk of the stream shares. AWS puts none in the chunks.
+        created: The creation time every chunk of the stream shares.
     """
+    if response_id is None:
+        response_id = f"chatcmpl-{uuid4().hex}"
+    if created is None:
+        created = int(time())
     if tool_index_map is None:
         tool_index_map = {}
 
@@ -634,7 +1264,6 @@ def _create_openai_chunk_from_aws_chunk(
     reasoning_content: str | None = None
     finish_reason: _FinishReason | None = None
     tool_call: ChoiceDeltaToolCall | None = None
-    usage: CompletionUsage | None = None
 
     if "contentBlockStart" in chunk:
         block_start = chunk["contentBlockStart"]
@@ -668,22 +1297,27 @@ def _create_openai_chunk_from_aws_chunk(
         elif "toolUse" in delta:
             tool_use = delta["toolUse"]
             tool_idx = tool_index_map.get(block_index, 0)
+            # As OpenAI streams a call: the id and name come once, on its first delta.
             tool_call = ChoiceDeltaToolCall(
                 index=tool_idx,
-                id="",
-                type="function",
-                function=ChoiceDeltaToolCallFunction(
-                    name="",
-                    arguments=tool_use.get("input", ""),
-                ),
+                function=ChoiceDeltaToolCallFunction(arguments=tool_use.get("input", "")),
             )
     elif "messageStop" in chunk:
         finish_reason = _map_stop_reason(chunk["messageStop"]["stopReason"])
     elif "messageStart" in chunk:
         content = ""
     elif "metadata" in chunk:
+        # The usage report gets a chunk of its own with no choices, as OpenAI's
+        # ``stream_options.include_usage`` chunk does, so consumers do not read it as content.
         usage_data = chunk["metadata"].get("usage")
-        usage = _extract_usage(usage_data) if usage_data else None
+        return ChatCompletionChunk(
+            id=response_id,
+            choices=[],
+            model=model,
+            created=created,
+            object="chat.completion.chunk",
+            usage=_extract_usage(usage_data) if usage_data else None,
+        )
     else:
         return None
 
@@ -699,12 +1333,11 @@ def _create_openai_chunk_from_aws_chunk(
 
     choice = ChunkChoice(delta=delta, finish_reason=finish_reason, index=0)
     return ChatCompletionChunk(
-        id=f"chatcmpl-{time()}",  # AWS doesn't provide an ID in the chunk
+        id=response_id,
         choices=[choice],
         model=model,
-        created=int(time()),
+        created=created,
         object="chat.completion.chunk",
-        usage=usage,
     )
 
 

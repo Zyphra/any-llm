@@ -78,7 +78,9 @@ class LLMProvider(StrEnum):
     REQUESTY = "requesty"
     SAMBANOVA = "sambanova"
     SAGEMAKER = "sagemaker"
+    SARVAM = "sarvam"
     TOGETHER = "together"
+    VERDA = "verda"
     VERTEXAI = "vertexai"
     VERTEXAIANTHROPIC = "vertexaianthropic"
     VLLM = "vllm"
@@ -92,6 +94,7 @@ class LLMProvider(StrEnum):
     EDENAI = "edenai"
     ZAI = "zai"
     TELNYX = "telnyx"
+    TINFOIL = "tinfoil"
     TYPESAFE = "typesafe"
 
     @classmethod
@@ -173,6 +176,7 @@ VERIFIED_PROVIDERS: frozenset[str] = VERIFIED_LOCAL_PROVIDERS | frozenset(
         LLMProvider.TOGETHER,
         LLMProvider.SAMBANOVA,
         LLMProvider.TYPESAFE,
+        LLMProvider.VERDA,
         LLMProvider.VOYAGE,
         LLMProvider.XAI,
         LLMProvider.ZAI,

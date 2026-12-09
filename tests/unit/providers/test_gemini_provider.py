@@ -1,5 +1,8 @@
+import asyncio
 import base64
+import io
 import json
+import wave
 from collections.abc import AsyncIterator
 from contextlib import contextmanager
 from typing import Any, cast
@@ -8,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 from google.genai import types
+from google.oauth2.credentials import Credentials
 from pydantic import BaseModel, ConfigDict
 
 from any_llm.exceptions import (
@@ -32,6 +36,7 @@ from any_llm.providers.gemini.utils import (
     _supports_multimodal_function_responses,
 )
 from any_llm.providers.vertexai import VertexaiProvider
+from any_llm.types.audio import AudioSpeechParams
 from any_llm.types.completion import (
     ChatCompletion,
     ChatCompletionMessage,
@@ -41,7 +46,11 @@ from any_llm.types.completion import (
     Function,
     PromptTokensDetails,
     ReasoningEffort,
+    ServerToolUsage,
 )
+from any_llm.types.messages import MessagesParams
+from any_llm.utils.messages_compat import messages_params_to_completion_params
+from any_llm.utils.redirects import async_request_hook, request_hook
 
 TEST_IMAGE_BYTES = b"test-image-bytes"
 TEST_PDF_BYTES = b"%PDF-1.4\ntest"
@@ -128,13 +137,28 @@ def test_gemini_api_base_passed_to_client() -> None:
         assert call_kwargs["http_options"].base_url == "https://custom.endpoint.com"
 
 
-def test_gemini_api_base_none_does_not_add_http_options() -> None:
-    """Test that no http_options is added when api_base is None."""
+def test_gemini_pins_v1beta_when_no_version_is_named() -> None:
+    """google-genai 3 defaults to v1, which lacks preview models, so the provider keeps v1beta."""
     with patch("any_llm.providers.gemini.gemini.genai.Client") as mock_client:
         GeminiProvider(api_key="test-key")
-        mock_client.assert_called_once()
         call_kwargs = mock_client.call_args[1]
-        assert "http_options" not in call_kwargs
+        assert call_kwargs["http_options"].api_version == "v1beta"
+        assert call_kwargs["http_options"].base_url is None
+
+
+def test_gemini_keeps_the_version_the_caller_names() -> None:
+    with patch("any_llm.providers.gemini.gemini.genai.Client") as mock_client:
+        GeminiProvider(api_key="test-key", http_options={"api_version": "v1"})
+        assert mock_client.call_args[1]["http_options"].api_version == "v1"
+
+
+def test_gemini_leaves_the_version_to_the_sdk_environment_variable() -> None:
+    with (
+        patch("any_llm.providers.gemini.gemini.genai.Client") as mock_client,
+        patch.dict("os.environ", {"GOOGLE_GENAI_API_VERSION": "v1alpha"}),
+    ):
+        GeminiProvider(api_key="test-key")
+        assert mock_client.call_args[1]["http_options"].api_version is None
 
 
 def test_gemini_api_base_does_not_override_explicit_http_options() -> None:
@@ -167,8 +191,8 @@ def test_gemini_api_base_with_dict_http_options() -> None:
         GeminiProvider(api_key="test-key", api_base="https://custom.endpoint.com", http_options={"timeout": 30})
         mock_client.assert_called_once()
         call_kwargs = mock_client.call_args[1]
-        assert call_kwargs["http_options"]["base_url"] == "https://custom.endpoint.com"
-        assert call_kwargs["http_options"]["timeout"] == 30
+        assert call_kwargs["http_options"].base_url == "https://custom.endpoint.com"
+        assert call_kwargs["http_options"].timeout == 30
 
 
 def test_gemini_api_base_env_var() -> None:
@@ -1132,6 +1156,81 @@ async def test_gemini_reasoning_effort_reaches_official_sdk_wire(
     await provider.client.aio.aclose()
 
     assert requests[0]["generationConfig"] == {"thinkingConfig": expected}
+
+
+def _gemini_sse_provider(provider_name: str, *responses: dict[str, object]) -> GoogleProvider:
+    body = "".join(f"data: {json.dumps(response)}\n\n" for response in responses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":streamGenerateContent")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    http_options = types.HttpOptions(httpx_async_client=http_client)
+    if provider_name == "vertexai":
+        return VertexaiProvider(
+            project="test-project",
+            location="us-central1",
+            credentials=Credentials("test-token"),  # type: ignore[no-untyped-call]
+            http_options=http_options,
+        )
+    return GeminiProvider(api_key="test-api-key", http_options=http_options)
+
+
+@pytest.mark.parametrize("provider_name", ["gemini", "vertexai"])
+@pytest.mark.parametrize("finish_reason", [None, "FINISH_REASON_UNSPECIFIED"])
+@pytest.mark.asyncio
+async def test_gemini_incomplete_stream_yields_partial_text_then_raises(
+    provider_name: str, finish_reason: str | None
+) -> None:
+    candidate: dict[str, object] = {"content": {"parts": [{"text": "partial"}], "role": "model"}}
+    if finish_reason is not None:
+        candidate["finishReason"] = finish_reason
+    provider = _gemini_sse_provider(provider_name, {"candidates": [candidate]})
+
+    try:
+        stream = await provider.acompletion(
+            model="gemini-2.5-flash", messages=[{"role": "user", "content": "Hi"}], stream=True
+        )
+
+        partial = await anext(stream)
+        assert partial.choices[0].delta.content == "partial"
+        assert partial.choices[0].finish_reason is None
+        with pytest.raises(ProviderError, match="stream ended before the provider sent a finish reason"):
+            await anext(stream)
+    finally:
+        await provider.client.aio.aclose()
+
+
+@pytest.mark.parametrize("provider_name", ["gemini", "vertexai"])
+@pytest.mark.parametrize(
+    ("terminal", "expected_finish_reason"),
+    [
+        ({"candidates": [{"finishReason": "STOP"}]}, "stop"),
+        ({"candidates": [{"finishReason": "OTHER"}]}, None),
+        ({"promptFeedback": {"blockReason": "SAFETY"}}, "content_filter"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gemini_terminal_stream_still_yields_later_usage(
+    provider_name: str, terminal: dict[str, object], expected_finish_reason: str | None
+) -> None:
+    provider = _gemini_sse_provider(
+        provider_name, terminal, {"usageMetadata": {"promptTokenCount": 2, "totalTokenCount": 2}}
+    )
+
+    try:
+        stream = await provider.acompletion(
+            model="gemini-2.5-flash", messages=[{"role": "user", "content": "Hi"}], stream=True
+        )
+        chunks = [chunk async for chunk in stream]
+    finally:
+        await provider.client.aio.aclose()
+
+    terminal_chunk, usage_chunk = chunks
+    assert terminal_chunk.choices[0].finish_reason == expected_finish_reason
+    assert usage_chunk.usage is not None
+    assert usage_chunk.usage.total_tokens == 2
 
 
 @pytest.mark.asyncio
@@ -3118,6 +3217,66 @@ def test_convert_messages_replays_assistant_text_ahead_of_its_tool_calls() -> No
     assert parts[1].thought_signature == b"call"
 
 
+def test_convert_messages_assistant_text_parts_become_one_text_part() -> None:
+    """Assistant content given as OpenAI text parts is sent as text, like a string."""
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hello, "}, {"type": "text", "text": "how can I help?"}],
+        },
+    ]
+
+    formatted_messages, _ = _convert_messages(messages)
+
+    parts = formatted_messages[1].parts
+    assert parts is not None
+    assert [part.text for part in parts] == ["Hello, how can I help?"]
+
+
+def test_convert_messages_assistant_refusal_part_is_kept_in_order() -> None:
+    """A refusal part is the model's own words, so it is replayed in place, not dropped."""
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Part one. "},
+                {"type": "refusal", "refusal": "I can't help with that."},
+            ],
+        },
+    ]
+
+    formatted_messages, _ = _convert_messages(messages)
+
+    parts = formatted_messages[1].parts
+    assert parts is not None
+    assert [part.text for part in parts] == ["Part one. I can't help with that."]
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ([{"type": "refusal", "refusal": "No."}], "No."),
+        ([{"type": "refusal"}, {"type": "text", "text": "Hi"}], "Hi"),
+        ([{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "Hi"}], "Hi"),
+        ([], ""),
+    ],
+)
+def test_convert_messages_assistant_content_parts_skip_what_has_no_text(content: Any, expected: str) -> None:
+    """A refusal alone is replayed, and parts without text (or of other types) add nothing."""
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": content},
+    ]
+
+    formatted_messages, _ = _convert_messages(messages)
+
+    parts = formatted_messages[1].parts
+    assert parts is not None
+    assert [part.text for part in parts] == [expected]
+
+
 @pytest.mark.parametrize("content", [None, "", [{"type": "text", "text": "ignored"}]])
 def test_convert_messages_tool_call_turn_without_text_emits_only_function_calls(content: Any) -> None:
     """Only a non-empty string adds a text part to a tool-call turn; the first call keeps the skip sentinel."""
@@ -3316,7 +3475,7 @@ def _media(function_response: types.FunctionResponse) -> list[tuple[str | None, 
     return [(blob.display_name, blob.mime_type, blob.data) for blob in blobs if blob is not None]
 
 
-def test_convert_messages_tool_result_media_becomes_function_response_parts_in_place() -> None:
+def test_convert_messages_tool_result_media_becomes_unnamed_function_response_parts_in_order() -> None:
     pdf = {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{base64.b64encode(b'%PDF').decode()}"}}
     content = [
         {"type": "text", "text": "Login page:"},
@@ -3329,26 +3488,20 @@ def test_convert_messages_tool_result_media_becomes_function_response_parts_in_p
     function_response = _tool_function_response(content)
 
     assert function_response.response == {
-        "result": [
-            {"type": "text", "text": "Login page:"},
-            {"$ref": "attachment-1"},
-            {"type": "text", "text": "Home page:"},
-            {"$ref": "attachment-2"},
-            {"$ref": "attachment-3"},
-        ]
+        "result": [{"type": "text", "text": "Login page:"}, {"type": "text", "text": "Home page:"}]
     }
     assert _media(function_response) == [
-        ("attachment-1", "image/png", TEST_IMAGE_BYTES),
-        ("attachment-2", "image/jpeg", b"second-image"),
-        ("attachment-3", "application/pdf", b"%PDF"),
+        (None, "image/png", TEST_IMAGE_BYTES),
+        (None, "image/jpeg", b"second-image"),
+        (None, "application/pdf", b"%PDF"),
     ]
 
 
 def test_convert_messages_tool_result_media_in_json_string_content_is_extracted() -> None:
     function_response = _tool_function_response(json.dumps([_image_block("image/png", TEST_IMAGE_BYTES)]))
 
-    assert function_response.response == {"result": [{"$ref": "attachment-1"}]}
-    assert _media(function_response) == [("attachment-1", "image/png", TEST_IMAGE_BYTES)]
+    assert function_response.response == {"result": []}
+    assert _media(function_response) == [(None, "image/png", TEST_IMAGE_BYTES)]
 
 
 @pytest.mark.parametrize(
@@ -3431,7 +3584,7 @@ def test_convert_completion_params_sends_tool_result_images_as_parts_for_the_mod
     )
 
     function_response = result["contents"][1].parts[0].function_response
-    assert _media(function_response) == [("attachment-1", "image/png", TEST_IMAGE_BYTES)]
+    assert _media(function_response) == [(None, "image/png", TEST_IMAGE_BYTES)]
 
 
 def test_streaming_completion_with_tool_call_without_args() -> None:
@@ -3569,6 +3722,45 @@ def test_convert_response_extracts_cached_tokens() -> None:
     assert response_dict["usage"]["completion_tokens"] == 50
     assert response_dict["usage"]["total_tokens"] == 150
     assert response_dict["usage"]["prompt_tokens_details"].cached_tokens == 80
+
+
+def _audio_cache_hit_usage() -> types.GenerateContentResponseUsageMetadata:
+    """A prompt of 100 text and 300 audio tokens, 250 of them read from the cache: 50 text and 200 audio."""
+    return types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=400,
+        candidates_token_count=10,
+        total_token_count=410,
+        cached_content_token_count=250,
+        prompt_tokens_details=[
+            types.ModalityTokenCount(modality=types.MediaModality.TEXT, token_count=100),
+            types.ModalityTokenCount(modality=types.MediaModality.AUDIO, token_count=300),
+        ],
+        cache_tokens_details=[
+            types.ModalityTokenCount(modality=types.MediaModality.TEXT, token_count=50),
+            types.ModalityTokenCount(modality=types.MediaModality.AUDIO, token_count=200),
+        ],
+    )
+
+
+def test_convert_response_extracts_cached_audio_tokens() -> None:
+    response = _make_gemini_response([types.Part(text="Hello!")], types.FinishReason.STOP)
+    response.usage_metadata = _audio_cache_hit_usage()
+
+    details = _convert_response_to_response_dict(response)["usage"]["prompt_tokens_details"]
+
+    assert (details.cached_tokens, details.audio_tokens, details.cached_audio_tokens) == (250, 300, 200)
+
+
+def test_streaming_chunk_extracts_cached_audio_tokens() -> None:
+    response = _make_gemini_response([types.Part(text="Hello!")], types.FinishReason.STOP)
+    response.model_version = "gemini-2.5-flash"
+    response.usage_metadata = _audio_cache_hit_usage()
+
+    chunk = _create_openai_chunk_from_google_chunk(response)
+
+    assert chunk.usage is not None
+    assert chunk.usage.prompt_tokens_details is not None
+    assert chunk.usage.prompt_tokens_details.cached_audio_tokens == 200
 
 
 def test_convert_response_includes_tool_use_prompt_tokens() -> None:
@@ -3855,6 +4047,71 @@ def test_convert_response_combines_cached_and_audio_input_tokens() -> None:
     usage = _convert_response_to_response_dict(response)["usage"]
 
     assert usage["prompt_tokens_details"] == PromptTokensDetails(cached_tokens=3000, audio_tokens=3000)
+
+
+def _grounded_response(web_search_queries: list[str] | None) -> types.GenerateContentResponse:
+    response = _make_gemini_response([types.Part(text="It is sunny.")], types.FinishReason.STOP)
+    assert response.candidates is not None
+    response.candidates[0].grounding_metadata = types.GroundingMetadata(web_search_queries=web_search_queries)
+    response.usage_metadata = types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=20, candidates_token_count=5, total_token_count=25
+    )
+    return response
+
+
+def test_convert_response_reports_grounding_queries_as_web_search_requests() -> None:
+    response = _grounded_response(["weather paris", "weather paris tomorrow"])
+
+    completion = GeminiProvider._convert_completion_response(
+        (_convert_response_to_response_dict(response), "gemini-3-flash")
+    )
+
+    assert completion.usage is not None
+    assert completion.usage.server_tool_use == ServerToolUsage(web_search_requests=2)
+    assert completion.usage.model_dump()["server_tool_use"] == {"web_search_requests": 2}
+
+
+def test_streaming_chunk_reports_grounding_queries_as_web_search_requests() -> None:
+    chunk = _create_openai_chunk_from_google_chunk(_grounded_response(["weather paris"]))
+
+    assert chunk.usage is not None
+    assert chunk.usage.server_tool_use == ServerToolUsage(web_search_requests=1)
+
+
+def test_convert_response_sums_grounding_queries_across_candidates() -> None:
+    response = _grounded_response(["a"])
+    assert response.candidates is not None
+    response.candidates.append(
+        types.Candidate(index=1, grounding_metadata=types.GroundingMetadata(web_search_queries=["b", "c"]))
+    )
+
+    usage = _convert_response_to_response_dict(response)["usage"]
+
+    assert usage["server_tool_use"] == ServerToolUsage(web_search_requests=3)
+
+
+@pytest.mark.parametrize("web_search_queries", [None, []], ids=["no-queries", "empty-queries"])
+def test_convert_response_omits_server_tool_use_without_grounding_queries(
+    web_search_queries: list[str] | None,
+) -> None:
+    usage = _convert_response_to_response_dict(_grounded_response(web_search_queries))["usage"]
+
+    assert "server_tool_use" not in usage
+
+
+def test_convert_response_without_grounding_keeps_the_openai_usage_shape() -> None:
+    response = _make_gemini_response([types.Part(text="Hi.")], types.FinishReason.STOP)
+    response.usage_metadata = types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=3, candidates_token_count=1, total_token_count=4
+    )
+
+    completion = GeminiProvider._convert_completion_response(
+        (_convert_response_to_response_dict(response), "gemini-3-flash")
+    )
+
+    assert completion.usage is not None
+    assert completion.usage.server_tool_use is None
+    assert "server_tool_use" not in completion.usage.model_dump()
 
 
 def test_convert_response_without_thought_tokens() -> None:
@@ -4277,6 +4534,29 @@ def test_convert_messages_file_uri_takes_its_mime_type_from_the_filename() -> No
     assert parts[0].file_data.mime_type == "application/pdf"
 
 
+def test_messages_url_document_without_extension_reaches_gemini_as_pdf() -> None:
+    params = MessagesParams(
+        model="gemini-2.5-flash",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "url", "url": "https://example.com/download?id=7"}},
+                ],
+            }
+        ],
+        max_tokens=1024,
+    )
+
+    formatted_messages, _ = _convert_messages(messages_params_to_completion_params(params)["messages"])
+
+    parts = formatted_messages[0].parts
+    assert parts is not None
+    assert parts[0].file_data is not None
+    assert parts[0].file_data.file_uri == "https://example.com/download?id=7"
+    assert parts[0].file_data.mime_type == "application/pdf"
+
+
 def test_convert_messages_file_uri_without_a_usable_filename_falls_back_to_octet_stream() -> None:
     messages = [
         {
@@ -4480,3 +4760,220 @@ def test_convert_models_list_strips_resource_prefix(name: str | None, expected_i
 
     assert [model.id for model in models] == [expected_id]
     assert models[0].owned_by == "google"
+
+
+PCM_FRAMES = b"\x00\x01\x02\x03\x04\x05\x06\x07"
+
+
+def _audio_response(data: bytes | None = PCM_FRAMES, mime_type: str = "audio/L16;codec=pcm;rate=24000") -> Any:
+    part = (
+        types.Part(inline_data=types.Blob(data=data, mime_type=mime_type)) if data is not None else types.Part(text="")
+    )
+    return types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(content=types.Content(role="model", parts=[part]), finish_reason=types.FinishReason.STOP)
+        ]
+    )
+
+
+@contextmanager
+def _mock_speech_client(response: Any) -> Any:
+    with patch("any_llm.providers.gemini.gemini.genai.Client") as mock_genai:
+        generate = AsyncMock(return_value=response)
+        mock_genai.return_value.aio.models.generate_content = generate
+        yield generate
+
+
+@pytest.mark.asyncio
+async def test_speech_asks_generate_content_for_audio_with_the_prebuilt_voice() -> None:
+    with _mock_speech_client(_audio_response()) as generate:
+        provider = GeminiProvider(api_key="test-key")
+        await provider._aspeech(
+            AudioSpeechParams(model_id="gemini-2.5-flash-preview-tts", input="Say cheerfully: hi", voice="Kore")
+        )
+
+    generate.assert_awaited_once()
+    call = generate.call_args.kwargs
+    assert call["model"] == "gemini-2.5-flash-preview-tts"
+    assert call["contents"] == "Say cheerfully: hi"
+    config = call["config"]
+    assert isinstance(config, types.GenerateContentConfig)
+    assert config.response_modalities == ["AUDIO"]
+    assert config.speech_config == types.SpeechConfig(
+        voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore"))
+    )
+
+
+@pytest.mark.asyncio
+async def test_speech_wraps_pcm_in_a_wav_container_at_the_reported_rate_by_default() -> None:
+    with _mock_speech_client(_audio_response(mime_type="audio/L16;codec=pcm;rate=16000")):
+        provider = GeminiProvider(api_key="test-key")
+        result = await provider._aspeech(
+            AudioSpeechParams(model_id="gemini-2.5-flash-preview-tts", input="hello", voice="Kore")
+        )
+
+    with wave.open(io.BytesIO(result), "rb") as handle:
+        assert handle.getnchannels() == 1
+        assert handle.getsampwidth() == 2
+        assert handle.getframerate() == 16000
+        assert handle.readframes(handle.getnframes()) == PCM_FRAMES
+
+
+@pytest.mark.asyncio
+async def test_speech_wav_falls_back_to_24khz_when_the_mime_type_has_no_rate() -> None:
+    with _mock_speech_client(_audio_response(mime_type="audio/pcm")):
+        provider = GeminiProvider(api_key="test-key")
+        result = await provider._aspeech(
+            AudioSpeechParams(
+                model_id="gemini-2.5-flash-preview-tts", input="hello", voice="Kore", response_format="wav"
+            )
+        )
+
+    with wave.open(io.BytesIO(result), "rb") as handle:
+        assert handle.getframerate() == 24000
+
+
+@pytest.mark.asyncio
+async def test_speech_pcm_returns_the_raw_samples() -> None:
+    with _mock_speech_client(_audio_response()):
+        provider = GeminiProvider(api_key="test-key")
+        result = await provider._aspeech(
+            AudioSpeechParams(
+                model_id="gemini-2.5-flash-preview-tts", input="hello", voice="Kore", response_format="pcm"
+            )
+        )
+
+    assert result == PCM_FRAMES
+
+
+@pytest.mark.asyncio
+async def test_speech_forwards_extra_kwargs_into_the_generation_config() -> None:
+    with _mock_speech_client(_audio_response()) as generate:
+        provider = GeminiProvider(api_key="test-key")
+        await provider._aspeech(
+            AudioSpeechParams(model_id="gemini-2.5-flash-preview-tts", input="hello", voice="Kore"),
+            temperature=0.2,
+        )
+
+    assert generate.call_args.kwargs["config"].temperature == 0.2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["mp3", "opus", "aac", "flac"])
+async def test_speech_rejects_formats_gemini_does_not_encode(response_format: str) -> None:
+    with _mock_speech_client(_audio_response()) as generate:
+        provider = GeminiProvider(api_key="test-key")
+        with pytest.raises(UnsupportedParameterError, match="response_format") as excinfo:
+            await provider._aspeech(
+                AudioSpeechParams(
+                    model_id="gemini-2.5-flash-preview-tts",
+                    input="hello",
+                    voice="Kore",
+                    response_format=response_format,  # type: ignore[arg-type]
+                )
+            )
+
+    assert response_format in str(excinfo.value)
+    generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [("instructions", "Speak slowly"), ("speed", 1.5)])
+async def test_speech_rejects_instructions_and_speed(field: str, value: Any) -> None:
+    with _mock_speech_client(_audio_response()) as generate:
+        provider = GeminiProvider(api_key="test-key")
+        with pytest.raises(UnsupportedParameterError, match=field):
+            await provider._aspeech(
+                AudioSpeechParams(
+                    model_id="gemini-2.5-flash-preview-tts", input="hello", voice="Kore", **{field: value}
+                )
+            )
+
+    generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _audio_response(data=None),
+        _audio_response(mime_type="image/png"),
+        types.GenerateContentResponse(candidates=[]),
+        types.GenerateContentResponse(
+            candidates=[types.Candidate(content=None, finish_reason=types.FinishReason.SAFETY)],
+            prompt_feedback=types.GenerateContentResponsePromptFeedback(block_reason=types.BlockedReason.SAFETY),
+        ),
+    ],
+    ids=["text-part-only", "non-audio-blob", "no-candidates", "blocked"],
+)
+async def test_speech_raises_when_the_reply_carries_no_audio(response: Any) -> None:
+    with _mock_speech_client(response):
+        provider = GeminiProvider(api_key="test-key")
+        with pytest.raises(ProviderError, match="returned no audio"):
+            await provider._aspeech(
+                AudioSpeechParams(model_id="gemini-2.5-flash-preview-tts", input="hello", voice="Kore")
+            )
+
+
+@pytest.mark.asyncio
+async def test_speech_moves_timeout_onto_http_options() -> None:
+    with _mock_speech_client(_audio_response()) as generate:
+        provider = GeminiProvider(api_key="test-key")
+        await provider._aspeech(
+            AudioSpeechParams(model_id="gemini-2.5-flash-preview-tts", input="hello", voice="Kore"), timeout=2.5
+        )
+
+    config = generate.call_args.kwargs["config"]
+    assert config.http_options is not None
+    assert config.http_options.timeout == 2500
+
+
+def test_gemini_keeps_the_api_key_off_cross_origin_redirects() -> None:
+    with patch("any_llm.providers.gemini.gemini.genai.Client") as mock_client:
+        GeminiProvider(api_key="test-key")
+
+    http_options = mock_client.call_args[1]["http_options"]
+    assert http_options.client_args["event_hooks"]["request"] == [request_hook("x-goog-api-key")]
+    assert http_options.async_client_args["event_hooks"]["request"] == [async_request_hook("x-goog-api-key")]
+    assert http_options.async_client_args["max_redirects"] == 1
+
+
+def test_gemini_redirect_guard_keeps_caller_client_args() -> None:
+    async def caller_hook(request: httpx.Request) -> None:
+        return None
+
+    caller_options = types.HttpOptions(
+        client_args={"trust_env": False},
+        async_client_args={"max_redirects": 5, "event_hooks": {"request": [caller_hook]}},
+    )
+    with patch("any_llm.providers.gemini.gemini.genai.Client") as mock_client:
+        GeminiProvider(api_key="test-key", http_options=caller_options)
+
+    http_options = mock_client.call_args[1]["http_options"]
+    assert http_options.client_args["trust_env"] is False
+    assert http_options.async_client_args["max_redirects"] == 5
+    assert http_options.async_client_args["event_hooks"]["request"] == [
+        caller_hook,
+        async_request_hook("x-goog-api-key"),
+    ]
+    assert caller_options.client_args == {"trust_env": False}
+    assert caller_options.async_client_args == {"max_redirects": 5, "event_hooks": {"request": [caller_hook]}}
+
+
+def test_gemini_redirect_guard_covers_caller_httpx_clients() -> None:
+    sync_client = httpx.Client()
+    async_client = httpx.AsyncClient()
+    caller_options = types.HttpOptions(httpx_client=sync_client, httpx_async_client=async_client)
+    try:
+        with patch("any_llm.providers.gemini.gemini.genai.Client") as mock_client:
+            GeminiProvider(api_key="test-key", http_options=caller_options)
+            GeminiProvider(api_key="test-key", http_options=caller_options)
+
+        http_options = mock_client.call_args[1]["http_options"]
+        assert sync_client.event_hooks["request"] == [request_hook("x-goog-api-key")]
+        assert async_client.event_hooks["request"] == [async_request_hook("x-goog-api-key")]
+        assert http_options.client_args is None
+        assert http_options.async_client_args is None
+    finally:
+        sync_client.close()
+        asyncio.run(async_client.aclose())

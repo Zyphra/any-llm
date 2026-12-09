@@ -1,4 +1,6 @@
 import json
+import re
+from collections.abc import Iterable, Iterator
 from time import time
 from typing import Any, Literal, cast
 
@@ -10,6 +12,8 @@ from any_llm.types.completion import (
     ChatCompletionMessageToolCall,
     Choice,
     ChoiceDelta,
+    ChoiceDeltaToolCall,
+    ChoiceDeltaToolCallFunction,
     ChunkChoice,
     CompletionParams,
     CompletionUsage,
@@ -18,27 +22,20 @@ from any_llm.types.completion import (
     Function,
     Usage,
 )
+from any_llm.utils.token_limit import resolve_output_token_limit
 
 
 def _convert_params(params: CompletionParams, kwargs: dict[str, Any]) -> dict[str, Any]:
     """Convert CompletionParams to kwargs for SageMaker API."""
     result_kwargs: dict[str, Any] = kwargs.copy()
 
-    messages = []
-    system_message = None
+    # SageMaker LLM containers (TGI, vLLM, LMI) serve the OpenAI chat schema, which reads system
+    # prompts from messages; TGI and vLLM ignore a top-level "system" field.
+    result_kwargs["messages"] = list(params.messages)
 
-    for message in params.messages:
-        if message["role"] == "system":
-            system_message = message["content"]
-        else:
-            messages.append(message)
-
-    result_kwargs["messages"] = messages
-    if system_message:
-        result_kwargs["system"] = system_message
-
-    if params.max_tokens:
-        result_kwargs["max_tokens"] = params.max_tokens
+    max_tokens = resolve_output_token_limit(params)
+    if max_tokens is not None:
+        result_kwargs["max_tokens"] = max_tokens
     if params.temperature is not None:
         result_kwargs["temperature"] = params.temperature
     if params.top_p is not None:
@@ -133,18 +130,80 @@ def _convert_response(response: dict[str, Any], model: str) -> ChatCompletion:
     )
 
 
+def _parse_stream_line(line: bytes) -> dict[str, Any] | None:
+    """Parse one line of a response stream, either JSON lines or server-sent events (`data: {...}`)."""
+    try:
+        payload = json.loads(line.strip().removeprefix(b"data:").decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+_MAX_STREAM_MESSAGE_BYTES = 1024 * 1024
+_STREAM_WHITESPACE = re.compile(r"[ \t\r]+")
+
+
+def _check_stream_message_size(size: int) -> None:
+    if size > _MAX_STREAM_MESSAGE_BYTES:
+        msg = f"SageMaker stream message exceeds {_MAX_STREAM_MESSAGE_BYTES} bytes"
+        raise ValueError(msg)
+
+
+def _iter_sagemaker_stream_lines(events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Yield individual JSON objects from newline-delimited JSON or SSE payload parts."""
+    decoder = json.JSONDecoder()
+    pending = b""
+    for event in events:
+        part = event.get("PayloadPart", {}).get("Bytes", b"")
+        segments = part.split(b"\n")
+        for index, segment in enumerate(segments):
+            # Preserve split UTF-8 sequences byte for byte until the next PayloadPart.
+            line = (pending + segment).decode("utf-8", errors="surrogateescape")
+            offset = 0
+            while offset < len(line):
+                whitespace = _STREAM_WHITESPACE.match(line, offset)
+                if whitespace:
+                    offset = whitespace.end()
+                    if offset == len(line):
+                        break
+
+                start = offset
+                if line.startswith("data:", offset):
+                    start += len("data:")
+                    whitespace = _STREAM_WHITESPACE.match(line, start)
+                    if whitespace:
+                        start = whitespace.end()
+                if not line.startswith("{", start):
+                    break
+
+                try:
+                    _, end = decoder.raw_decode(line, start)
+                except json.JSONDecodeError:
+                    break
+
+                record = line[offset:end].encode("utf-8", errors="surrogateescape")
+                _check_stream_message_size(len(record))
+                offset = end
+                yield {"PayloadPart": {"Bytes": record}}
+
+            suffix = line[offset:].encode("utf-8", errors="surrogateescape")
+            _check_stream_message_size(len(suffix))
+            # A newline ends the record even when it is malformed or an SSE marker.
+            pending = suffix if index == len(segments) - 1 else b""
+
+
 def _create_openai_chunk_from_sagemaker_chunk(event: dict[str, Any], model: str) -> ChatCompletionChunk | None:
     """Create an OpenAI ChatCompletionChunk from a SageMaker streaming event."""
     if "PayloadPart" not in event:
         return None
 
-    try:
-        payload = json.loads(event["PayloadPart"]["Bytes"].decode("utf-8"))
-    except (json.JSONDecodeError, KeyError):
+    payload = _parse_stream_line(event["PayloadPart"].get("Bytes", b""))
+    if payload is None:
         return None
 
     content: str | None = None
-    finish_reason: Literal["stop", "length"] | None = None
+    finish_reason: Literal["stop", "length", "tool_calls"] | None = None
+    tool_calls: list[ChoiceDeltaToolCall] | None = None
 
     if "token" in payload:
         content = payload["token"]["text"]
@@ -158,22 +217,50 @@ def _create_openai_chunk_from_sagemaker_chunk(event: dict[str, Any], model: str)
     elif payload.get("choices"):
         delta = payload["choices"][0].get("delta", {})
         content = delta.get("content")
+        if delta.get("tool_calls"):
+            tool_calls = [
+                ChoiceDeltaToolCall(
+                    index=tc.get("index", i),
+                    id=tc.get("id"),
+                    type="function" if tc.get("type") == "function" or tc.get("function") else None,
+                    function=ChoiceDeltaToolCallFunction(
+                        name=tc["function"].get("name"),
+                        arguments=tc["function"].get("arguments"),
+                    )
+                    if tc.get("function")
+                    else None,
+                )
+                for i, tc in enumerate(delta["tool_calls"])
+            ]
         finish_reason_raw = payload["choices"][0].get("finish_reason")
-        if finish_reason_raw:
-            finish_reason = "length" if finish_reason_raw == "length" else "stop"
+        if finish_reason_raw == "length":
+            finish_reason = "length"
+        elif finish_reason_raw == "tool_calls":
+            finish_reason = "tool_calls"
+        elif finish_reason_raw:
+            finish_reason = "stop"
 
-    if payload.get("is_finished"):
+    if payload.get("is_finished") and finish_reason is None:
         finish_reason = "stop"
 
-    delta = ChoiceDelta(content=content, role="assistant")
+    delta = ChoiceDelta(content=content, role="assistant", tool_calls=tool_calls)
     choice = ChunkChoice(delta=delta, finish_reason=finish_reason, index=0)
 
+    usage: CompletionUsage | None = None
+    if usage_data := payload.get("usage"):
+        usage = CompletionUsage(
+            completion_tokens=usage_data.get("completion_tokens", 0),
+            prompt_tokens=usage_data.get("prompt_tokens", 0),
+            total_tokens=usage_data.get("total_tokens", 0),
+        )
+
     return ChatCompletionChunk(
-        id=f"chatcmpl-{int(time())}",
+        id=payload.get("id") or f"chatcmpl-{int(time())}",
         choices=[choice],
         model=model,
-        created=int(time()),
+        created=payload.get("created") or int(time()),
         object="chat.completion.chunk",
+        usage=usage,
     )
 
 

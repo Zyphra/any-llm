@@ -4,11 +4,11 @@ import functools
 import os
 import re
 import warnings
-from collections.abc import Callable
-from decimal import Decimal, InvalidOperation
+from collections.abc import Callable, Mapping
+from decimal import Decimal, DecimalException
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from any_llm.exceptions import (
     AnyLLMError,
@@ -66,7 +66,8 @@ _ERROR_PATTERNS: tuple[tuple[str, type[AnyLLMError]], ...] = (
     # SDK's "invalid" wording and the field paths it embeds would otherwise pick the class.
     # Matched by name, not by 2xx status: Anthropic raises mid-stream errors with the stream's 200.
     (r"responsevalidation", ProviderError),
-    (r"ratelimit|rate_limit|too many requests|rate limit|quota exceeded", RateLimitError),
+    # botocore names the error code in parentheses; the bare word "throttle" can be a parameter name.
+    (r"ratelimit|rate_limit|too many requests|rate limit|quota exceeded|\(throttlingexception\)", RateLimitError),
     (
         (
             r"auth|permission|invalid api key|invalid key|unauthorized|authentication|"
@@ -196,6 +197,14 @@ def _extract_status_code(exception: Exception) -> int | None:
             if isinstance(response_status, int) and not isinstance(response_status, bool):
                 return response_status
 
+    # botocore's ClientError keeps the parsed response as a dict. An EventStreamError
+    # raised mid-stream has no ResponseMetadata, so it stays None.
+    if isinstance(response, dict):
+        metadata = response.get("ResponseMetadata")
+        response_status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
+        if isinstance(response_status, int) and not isinstance(response_status, bool):
+            return response_status
+
     return None
 
 
@@ -211,12 +220,22 @@ def _error_body_dicts(exception: Exception) -> tuple[dict[str, Any], ...]:
     """
     body = getattr(exception, "body", None)
     if not isinstance(body, dict):
-        return ()
+        return _botocore_error_dicts(exception)
 
     nested = body.get("error")
     if isinstance(nested, dict):
         return (nested, body)
     return (body,)
+
+
+def _botocore_error_dicts(exception: Exception) -> tuple[dict[str, Any], ...]:
+    """Botocore's ``response["Error"]``, with its ``Code`` under the lowercase name the other SDKs use."""
+    response = getattr(exception, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    if not isinstance(error, dict):
+        return ()
+    # Unmodeled errors parse with an empty Code.
+    return ({"code": error.get("Code") or None},)
 
 
 def _extract_string_field(exception: Exception, name: str, bodies: tuple[dict[str, Any], ...]) -> str | None:
@@ -276,15 +295,43 @@ def _header_value(exception: Exception, names: tuple[str, ...]) -> str | None:
     return None
 
 
-def _milliseconds_to_seconds(value: str) -> str | None:
-    """Convert a millisecond count to a decimal seconds string, or None if it is not a valid count."""
+_RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo"
+
+# Fixed-point formatting writes out every digit of the exponent, so a value such
+# as "1e999999" would become a megabyte-long string; no real delay needs this many.
+_MAX_DELAY_EXPONENT = 18
+
+
+def _to_seconds(value: str, per_second: int) -> str | None:
+    """Convert a count of 1/per_second-second units to a decimal seconds string, or None if it is not a valid count."""
     try:
-        milliseconds = Decimal(value.strip())
-    except InvalidOperation:
+        count = Decimal(value.strip())
+        if not count.is_finite() or count < 0 or abs(count.adjusted()) > _MAX_DELAY_EXPONENT:
+            return None
+        return format(count / per_second, "f")
+    except DecimalException:  # not a number, or too large to divide
         return None
-    if not milliseconds.is_finite() or milliseconds < 0:
+
+
+def _google_retry_delay(exception: Exception) -> str | None:
+    """Return the ``retryDelay`` of a ``google.rpc.RetryInfo`` in the error body, as seconds.
+
+    Gemini sends no ``Retry-After`` header on a 429. It puts the delay in the
+    body's ``error.details`` instead, as a protobuf Duration string such as
+    ``"20s"``, and google-genai keeps that body on the exception's ``details``.
+    """
+    body = getattr(exception, "details", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    if not isinstance(details, list):
         return None
-    return format(milliseconds / 1000, "f")
+
+    for detail in details:
+        if isinstance(detail, dict) and detail.get("@type") == _RETRY_INFO_TYPE:
+            delay = detail.get("retryDelay")
+            if isinstance(delay, str) and delay.endswith("s"):
+                return _to_seconds(delay[:-1], 1)
+    return None
 
 
 def _extract_retry_after(exception: Exception) -> str | None:
@@ -293,16 +340,17 @@ def _extract_retry_after(exception: Exception) -> str | None:
     ``Retry-After`` is returned verbatim, because it is either a number of
     seconds or an HTTP-date and normalizing it would throw away the caller's
     ability to tell the two apart. When it is absent, ``retry-after-ms`` (sent
-    by some SDKs and APIs) is converted to seconds.
+    by some SDKs and APIs) is converted to seconds, and after that a Google
+    ``RetryInfo`` in the error body, which is where Gemini sends its delay.
     """
     retry_after = _header_value(exception, ("retry-after", "Retry-After"))
     if retry_after is not None:
         return retry_after
 
     retry_after_ms = _header_value(exception, ("retry-after-ms", "Retry-After-Ms"))
-    if retry_after_ms is None:
-        return None
-    return _milliseconds_to_seconds(retry_after_ms)
+    if retry_after_ms is not None:
+        return _to_seconds(retry_after_ms, 1000)
+    return _google_retry_delay(exception)
 
 
 def _provider_pick(classify: ExceptionClassifier, exception: Exception) -> type[AnyLLMError] | None:
@@ -331,7 +379,8 @@ def convert_exception(
     ``param``, ``type``) is carried onto the unified exception so
     consumers can classify a failure without unwrapping ``original_exception``,
     and a :class:`~any_llm.exceptions.RateLimitError` additionally carries the
-    ``Retry-After`` header when the provider sent one.
+    retry delay when the provider sent one: its ``Retry-After`` header, else
+    ``retry-after-ms`` in seconds, else a Google ``RetryInfo`` in the error body.
 
     Args:
         exception: The original exception from the SDK
@@ -373,6 +422,69 @@ def convert_exception(
     return error
 
 
+_STREAM_ERROR_MESSAGE = "The provider reported an error during streaming"
+_MIN_ERROR_STATUS = 400
+_MAX_STATUS = 599
+
+
+def _chunk_field(chunk: Any, name: str) -> Any:
+    """Read ``name`` off a mapping, or off an SDK model that keeps unknown fields as attributes."""
+    if isinstance(chunk, Mapping):
+        return chunk.get(name)
+    if isinstance(chunk, BaseModel):
+        return getattr(chunk, name, None)
+    return None
+
+
+def raise_for_error_chunk(chunk: Any) -> None:
+    """Raise the provider's failure when a streamed chunk is an error payload, not a completion chunk.
+
+    Some OpenAI-compatible SDKs (Fireworks among them) yield an ``{"error": {...}}`` SSE event
+    as if it were a chunk, and older OpenAI-compatible servers send a flat
+    ``{"object": "error", ...}``. Validating either as a ``ChatCompletionChunk`` fails on
+    fields the payload never had, which hides the provider's message behind a schema error.
+
+    Raises regardless of ``ANY_LLM_UNIFIED_EXCEPTIONS``, since there is no SDK exception to
+    re-raise in its place. The class is the one ``convert_exception`` would pick from the
+    status the body carries, else from its message, type and code. The exception handler
+    fills in ``provider_name``.
+    """
+    error = _chunk_field(chunk, "error")
+    # An empty mapping is still an error payload; only a falsy non-mapping (``"error": null``) is not.
+    if isinstance(error, Mapping):
+        body = error
+    elif error:
+        body = {"message": str(error)}
+    elif _chunk_field(chunk, "object") == "error":
+        body = chunk
+    else:
+        return
+
+    message = _chunk_field(body, "message")
+    if not isinstance(message, str) or not message:
+        message = _STREAM_ERROR_MESSAGE
+    code = _chunk_field(body, "code")
+    error_type = _chunk_field(body, "type")
+    param = _chunk_field(body, "param")
+
+    # OpenRouter-style bodies put the HTTP status in an integer "code".
+    status_code = next(
+        (
+            value
+            for value in (_chunk_field(body, "status_code"), _chunk_field(body, "status"), code)
+            if isinstance(value, int) and not isinstance(value, bool) and _MIN_ERROR_STATUS <= value <= _MAX_STATUS
+        ),
+        None,
+    )
+    code = code if isinstance(code, str) else None
+    error_type = error_type if isinstance(error_type, str) else None
+    param = param if isinstance(param, str) else None
+
+    exc_text = " ".join(part for part in (_URL_PATTERN.sub("", message), error_type, code) if part).lower()
+    error_class = _classify(exc_text, status_code)
+    raise error_class(message=message, status_code=status_code, code=code, param=param, error_type=error_type)
+
+
 def _handle_exception(
     exception: Exception,
     provider_name: str,
@@ -398,8 +510,11 @@ def _handle_exception(
 
     """
     # AnyLLMError subclasses are already unified exceptions and should not be re-processed
-    # or trigger the deprecation warning.
+    # or trigger the deprecation warning. One raised by any-llm's own conversion code
+    # (raise_for_error_chunk, a truncated stream) does not know which provider it ran for.
     if isinstance(exception, AnyLLMError):
+        if exception.provider_name is None:
+            exception.provider_name = provider_name
         raise exception
 
     # When using response_format with a Pydantic model, acompletion() deserializes the
