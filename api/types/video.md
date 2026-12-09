@@ -28,6 +28,8 @@ Generation is slow, so every provider returns a job first. Poll it with
 | `progress` | `int \| None` | Percent complete, when the provider reports it. |
 | `seconds` | `int \| None` | Length of the video in seconds, when the provider reports it. |
 | `size` | `str \| None` | ``WIDTHxHEIGHT`` of the output, when the provider reports it. |
+| `cost` | `float \| None` | What the provider charged for the job, in USD, when it reports it. |
+| `tokens` | `int \| None` | The units the provider bills the job by, when it bills video by tokens and reports them. |
 | `error` | `VideoError \| None` | Why a `failed` job failed. |
 | `outputs` | `list[VideoOutput]` | The rendered videos; empty until `completed`. |
 
@@ -61,9 +63,14 @@ Parameters for video generation requests.
 | `model_id` | `str` | The provider's own model ID, without a ``provider:`` prefix. |
 | `prompt` | `str` | What the video shows. |
 | `seconds` | `int \| None` | Length of the video in seconds. |
-| `size` | `str \| None` | ``WIDTHxHEIGHT``, such as ``1280x720``. |
+| `size` | `str \| None` | ``WIDTHxHEIGHT``, such as ``1280x720``. Says both how sharp and what shape; not combined with `resolution` or `aspect_ratio`. |
+| `resolution` | `str \| None` | How sharp, by short side: ``480p``, ``720p``, ``1080p`` or ``4k``. Pair it with `aspect_ratio` for the shape. |
+| `aspect_ratio` | `str \| None` | What shape, as ``WIDTH:HEIGHT`` such as ``16:9`` or ``9:16``. |
 | `seed` | `int \| None` | Seed for reproducible generation. |
 | `negative_prompt` | `str \| None` | What the video should not contain. |
 | `reference_images` | `list[str] \| None` | Image URLs, provider file URIs or ``data:`` URLs the video takes its subjects or style from. |
+| `reference_audios` | `list[str] \| None` | Audio URLs the video follows, for lip sync, beat-matched motion or a sound track. |
+| `reference_videos` | `list[str] \| None` | Video URLs or provider file URIs the video takes its motion, subjects or style from. |
 | `first_frame` | `str \| None` | Image the video starts from, in the same forms as `reference_images`. |
 | `last_frame` | `str \| None` | Image the video ends on, in the same forms as `reference_images`. |
+| `generate_audio` | `bool \| None` | Whether the video carries a sound track. ``None`` leaves the provider's default. |
