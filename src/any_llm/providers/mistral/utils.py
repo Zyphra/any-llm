@@ -49,6 +49,11 @@ if TYPE_CHECKING:
 _MISTRAL_FINISH_REASON_MAP = {"model_length": "length"}
 
 
+def _serialize_mistral_tool_arguments(arguments: dict[str, Any] | str) -> str:
+    # Mistral may return arguments as an already-parsed dict; an empty dict must still serialize to "{}".
+    return arguments if isinstance(arguments, str) else json.dumps(arguments)
+
+
 def _convert_mistral_tool_calls_to_any_llm(
     tool_calls: list[MistralToolCall],
 ) -> list[ChatCompletionMessageToolCall] | None:
@@ -58,15 +63,6 @@ def _convert_mistral_tool_calls_to_any_llm(
 
     any_llm_tool_calls: list[ChatCompletionMessageFunctionToolCall | ChatCompletionMessageToolCall] = []
     for tool_call in tool_calls:
-        arguments = ""
-        if tool_call.function and tool_call.function.arguments:
-            if isinstance(tool_call.function.arguments, dict):
-                arguments = json.dumps(tool_call.function.arguments)
-            elif isinstance(tool_call.function.arguments, str):
-                arguments = tool_call.function.arguments
-            else:
-                arguments = str(tool_call.function.arguments)
-
         if not tool_call.id or not tool_call.function or not tool_call.function.name:
             continue
 
@@ -75,7 +71,7 @@ def _convert_mistral_tool_calls_to_any_llm(
             type="function",
             function=Function(
                 name=tool_call.function.name,
-                arguments=arguments,
+                arguments=_serialize_mistral_tool_arguments(tool_call.function.arguments),
             ),
         )
         any_llm_tool_calls.append(any_llm_tool_call)
@@ -93,28 +89,24 @@ def _convert_mistral_streaming_tool_calls_to_any_llm(
     any_llm_tool_calls = []
     for tool_call in tool_calls:
         index = tool_call.index if tool_call.index is not None else 0
+        arguments = _serialize_mistral_tool_arguments(tool_call.function.arguments)
 
-        arguments = ""
-        if tool_call.function and tool_call.function.arguments:
-            if isinstance(tool_call.function.arguments, dict):
-                arguments = json.dumps(tool_call.function.arguments)
-            elif isinstance(tool_call.function.arguments, str):
-                arguments = tool_call.function.arguments
-            else:
-                arguments = str(tool_call.function.arguments)
-
-        if not tool_call.id or not tool_call.function or not tool_call.function.name:
+        if tool_call.id and tool_call.function.name:
+            openai_tool_call = ChoiceDeltaToolCall(
+                index=index,
+                id=tool_call.id,
+                type="function",
+                function=ChoiceDeltaToolCallFunction(name=tool_call.function.name, arguments=arguments),
+            )
+        elif arguments:
+            # Models Mistral hosts from other vendors (DeepSeek, for one) stream a call the way
+            # OpenAI does: its id and name on the first delta, then argument fragments that the
+            # SDK fills with id=None and name="". Clients join those fragments by index.
+            openai_tool_call = ChoiceDeltaToolCall(
+                index=index, function=ChoiceDeltaToolCallFunction(arguments=arguments)
+            )
+        else:
             continue
-
-        openai_tool_call = ChoiceDeltaToolCall(
-            index=index,
-            id=tool_call.id,
-            type="function",
-            function=ChoiceDeltaToolCallFunction(
-                name=tool_call.function.name,
-                arguments=arguments,
-            ),
-        )
         any_llm_tool_calls.append(openai_tool_call)
 
     return any_llm_tool_calls

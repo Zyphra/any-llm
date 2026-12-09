@@ -9,6 +9,7 @@ from any_llm.api import (
     apoll_video,
     aretrieve_video,
     avideo_generation,
+    complete_video_job,
     download_video,
     poll_video,
     retrieve_video,
@@ -63,11 +64,16 @@ async def test_avideo_generation_with_explicit_provider_passes_all_params() -> N
             provider="together",
             seconds=5,
             size="1280x720",
+            resolution="720p",
+            aspect_ratio="16:9",
             seed=7,
             negative_prompt="blurry",
             reference_images=["https://img/1.png"],
+            reference_audios=["https://audio/beat.mp3"],
+            reference_videos=["https://video/moves.mp4"],
             first_frame="https://img/first.png",
             last_frame="https://img/last.png",
+            generate_audio=True,
             fps=24,
         )
 
@@ -76,11 +82,16 @@ async def test_avideo_generation_with_explicit_provider_passes_all_params() -> N
     assert provider.avideo_generation.call_args[1] == {
         "seconds": 5,
         "size": "1280x720",
+        "resolution": "720p",
+        "aspect_ratio": "16:9",
         "seed": 7,
         "negative_prompt": "blurry",
         "reference_images": ["https://img/1.png"],
+        "reference_audios": ["https://audio/beat.mp3"],
+        "reference_videos": ["https://video/moves.mp4"],
         "first_frame": "https://img/first.png",
         "last_frame": "https://img/last.png",
+        "generate_audio": True,
         "fps": 24,
     }
 
@@ -90,10 +101,18 @@ def test_sync_video_generation_dispatches() -> None:
     provider.video_generation = Mock(return_value=_job())
 
     with patch("any_llm.any_llm.AnyLLM.create", return_value=provider):
-        result = video_generation("together:ByteDance/Seedance-2.0", prompt="A fish", seconds=5)
+        result = video_generation(
+            "together:ByteDance/Seedance-2.0",
+            prompt="A fish",
+            seconds=5,
+            reference_videos=["https://video/swim.mp4"],
+            generate_audio=False,
+        )
 
     assert provider.video_generation.call_args[0] == ("ByteDance/Seedance-2.0", "A fish")
     assert provider.video_generation.call_args[1]["seconds"] == 5
+    assert provider.video_generation.call_args[1]["reference_videos"] == ["https://video/swim.mp4"]
+    assert provider.video_generation.call_args[1]["generate_audio"] is False
     assert result.id == "vid-1"
 
 
@@ -160,6 +179,42 @@ async def test_base_methods_raise_when_a_supporting_provider_has_no_implementati
         await AnyLLM._avideo_generation(base, VideoGenerationParams(model_id="some-model", prompt="A cat"))
     with pytest.raises(NotImplementedError, match="Subclasses must implement _aretrieve_video"):
         await AnyLLM._aretrieve_video(base, "vid-1")
+
+
+def test_complete_video_job_unsupported_provider_raises_not_implemented() -> None:
+    base = _base(supports=False)
+    with pytest.raises(NotImplementedError, match="doesn't support video generation"):
+        AnyLLM.complete_video_job(base, {"request_id": "vid-1"})
+    base._complete_video_job.assert_not_called()
+
+
+def test_complete_video_job_forwards_to_the_provider() -> None:
+    base = _base()
+    base._complete_video_job = Mock(return_value=_job("completed"))
+
+    result = AnyLLM.complete_video_job(base, {"request_id": "vid-1"}, model="some-model")
+
+    base._complete_video_job.assert_called_once_with({"request_id": "vid-1"}, model="some-model")
+    assert result.done
+
+
+def test_base_complete_video_job_raises_for_a_provider_without_webhooks() -> None:
+    with pytest.raises(NotImplementedError, match="does not deliver video jobs to a webhook"):
+        AnyLLM._complete_video_job(_base(), {"request_id": "vid-1"}, model=None)
+
+
+def test_complete_video_job_dispatches() -> None:
+    provider = Mock()
+    provider.complete_video_job = Mock(return_value=_job("completed"))
+    payload = {"request_id": "vid-1", "inference_status": {"status": "succeeded"}}
+
+    with patch("any_llm.any_llm.AnyLLM.create", return_value=provider) as mock_create:
+        result = complete_video_job("deepinfra", payload, model="some-model", api_key="k", api_base="https://x")
+
+    assert mock_create.call_args.args[0] == LLMProvider.DEEPINFRA
+    assert mock_create.call_args.kwargs == {"api_key": "k", "api_base": "https://x"}
+    provider.complete_video_job.assert_called_once_with(payload, model="some-model")
+    assert result.status == "completed"
 
 
 @pytest.mark.asyncio
@@ -345,7 +400,7 @@ def test_provider_metadata_reports_video_generation() -> None:
 
 
 def test_supports_video_generation_only_on_expected_providers() -> None:
-    expected_supported = {LLMProvider.GEMINI, LLMProvider.TOGETHER}
+    expected_supported = {LLMProvider.DEEPINFRA, LLMProvider.GEMINI, LLMProvider.TOGETHER}
 
     for provider_enum in expected_supported:
         cls = AnyLLM.get_provider_class(provider_enum)
@@ -359,3 +414,55 @@ def test_supports_video_generation_only_on_expected_providers() -> None:
         except ImportError:
             continue
         assert cls.SUPPORTS_VIDEO_GENERATION is False, f"{provider_enum.value} should not support video generation"
+
+
+def test_parse_shape_returns_none_without_a_size_or_tier() -> None:
+    assert VideoGenerationParams(model_id="m", prompt="p").parse_shape() is None
+
+
+def test_parse_shape_reads_a_size_as_short_side_ratio_and_dimensions() -> None:
+    shape = VideoGenerationParams(model_id="m", prompt="p", size="720x1280").parse_shape()
+    assert shape is not None
+    assert shape.short_side == 720
+    assert shape.ratio == pytest.approx(9 / 16)
+    assert shape.dimensions == (720, 1280)
+    assert shape.described == "720x1280"
+
+
+@pytest.mark.parametrize(
+    ("resolution", "aspect_ratio", "short_side", "ratio", "described"),
+    [
+        ("480p", "16:9", 480, 16 / 9, "480p 16:9"),
+        ("1080P", None, 1080, None, "1080P"),
+        ("4k", "9:16", 2160, 9 / 16, "4k 9:16"),
+        (None, "1:1", None, 1.0, "1:1"),
+    ],
+)
+def test_parse_shape_reads_a_resolution_tier_and_aspect_ratio(
+    resolution: str | None, aspect_ratio: str | None, short_side: int | None, ratio: float | None, described: str
+) -> None:
+    params = VideoGenerationParams(model_id="m", prompt="p", resolution=resolution, aspect_ratio=aspect_ratio)
+    shape = params.parse_shape()
+    assert shape is not None
+    assert shape.short_side == short_side
+    assert shape.ratio == (ratio if ratio is None else pytest.approx(ratio))
+    assert shape.dimensions is None
+    assert shape.described == described
+
+
+def test_parse_shape_rejects_size_combined_with_a_tier_or_ratio() -> None:
+    params = VideoGenerationParams(model_id="m", prompt="p", size="854x480", aspect_ratio="16:9")
+    with pytest.raises(InvalidRequestError, match="either size or resolution and aspect_ratio, not both"):
+        params.parse_shape()
+
+
+@pytest.mark.parametrize("resolution", ["480", "hd", "p720", "4K2", "²p"])
+def test_parse_shape_rejects_a_malformed_resolution(resolution: str) -> None:
+    with pytest.raises(InvalidRequestError, match=f"such as 720p, or 4k, not {resolution!r}"):
+        VideoGenerationParams(model_id="m", prompt="p", resolution=resolution).parse_shape()
+
+
+@pytest.mark.parametrize("aspect_ratio", ["16x9", "16:", "wide", "16:0", "0:9", "²:3"])
+def test_parse_shape_rejects_a_malformed_aspect_ratio(aspect_ratio: str) -> None:
+    with pytest.raises(InvalidRequestError, match=f"such as 16:9, not {aspect_ratio!r}"):
+        VideoGenerationParams(model_id="m", prompt="p", aspect_ratio=aspect_ratio).parse_shape()

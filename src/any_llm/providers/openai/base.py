@@ -47,6 +47,7 @@ from any_llm.types.moderation import ModerationResponse
 from any_llm.types.responses import ParsedResponse, Response, ResponsesParams, ResponseStreamEvent
 from any_llm.utils.aio import aclose_quietly
 from any_llm.utils.decide import question_to_dict
+from any_llm.utils.exception_handler import raise_for_error_chunk
 from any_llm.utils.reasoning import strip_extra_content
 from any_llm.utils.structured_output import (
     build_responses_text_format,
@@ -63,6 +64,25 @@ from .messages_responses import (
 
 if TYPE_CHECKING:
     from openai._types import RequestOptions
+
+
+def _validate_listed_model(model: Any) -> Model:
+    """Validate one ``/models`` entry, filling the OpenAI fields a gateway left out.
+
+    The OpenAI SDK builds its objects without validating, so an entry missing
+    ``owned_by``, ``created`` or ``object`` (TokenHub omits ``owned_by``) only
+    fails here, where it would otherwise refuse the whole listing.
+    """
+    if isinstance(model, Model):
+        return model
+    data: dict[str, Any] = model.model_dump() if isinstance(model, BaseModel) else dict(model)
+    if data.get("object") is None:
+        data["object"] = "model"
+    if data.get("owned_by") is None:
+        data["owned_by"] = "unknown"
+    if data.get("created") is None:
+        data["created"] = 0
+    return Model.model_validate(data)
 
 
 class OpenAIChunkStream(AsyncIterator[ChatCompletionChunk]):
@@ -82,6 +102,8 @@ class OpenAIChunkStream(AsyncIterator[ChatCompletionChunk]):
         self._iterator = aiter(response)
         self._convert = convert
         self._closed = False
+        self._open_choices: set[int] = set()
+        self._finished_choices: set[int] = set()
 
     @override
     def __aiter__(self) -> "OpenAIChunkStream":
@@ -92,10 +114,29 @@ class OpenAIChunkStream(AsyncIterator[ChatCompletionChunk]):
         if self._closed:
             raise StopAsyncIteration
         try:
-            return self._convert(await anext(self._iterator))
+            raw_chunk = await anext(self._iterator)
+            raise_for_error_chunk(raw_chunk)
+            chunk = self._convert(raw_chunk)
+        except StopAsyncIteration:
+            await self.aclose()
+            if self._open_choices:
+                msg = (
+                    "The stream ended before the provider sent a finish_reason for choice(s) "
+                    f"{sorted(self._open_choices)}; the response is incomplete."
+                )
+                raise ProviderError(msg) from None
+            raise
         except BaseException:
             await self.aclose()
             raise
+        for choice in chunk.choices:
+            # A finished choice stays finished: LiteLLM repeats it, finish_reason null, on its usage chunk.
+            if choice.finish_reason is not None:
+                self._open_choices.discard(choice.index)
+                self._finished_choices.add(choice.index)
+            elif choice.index not in self._finished_choices:
+                self._open_choices.add(choice.index)
+        return chunk
 
     async def aclose(self) -> None:
         if not self._closed:
@@ -241,12 +282,12 @@ class BaseOpenAIProvider(AnyLLM):
         """Convert OpenAI list models response to OpenAI format (passthrough)."""
         if hasattr(response, "data"):
             # Validate each model in the data
-            return [Model.model_validate(model) if not isinstance(model, Model) else model for model in response.data]
+            return [_validate_listed_model(model) for model in response.data]
         # If it's already a sequence of our Model type, return it
         if isinstance(response, (list, tuple)) and all(isinstance(item, Model) for item in response):
             return response
         # Otherwise, validate each item
-        return [Model.model_validate(item) if not isinstance(item, Model) else item for item in response]
+        return [_validate_listed_model(item) for item in response]
 
     @override
     def _init_client(self, api_key: str | None = None, api_base: str | None = None, **kwargs: Any) -> None:
@@ -311,11 +352,13 @@ class BaseOpenAIProvider(AnyLLM):
             # dataclasses request schema-conformant JSON via text.format and are parsed by the base layer.
             create_kwargs.pop("text", None)
             if issubclass(response_format, BaseModel):
-                return await self.client.responses.parse(
+                # openai>=3.42 overloads parse() on parse_as, which the spread kwargs could carry, so mypy infers Any.
+                parsed: ParsedResponse[Any] = await self.client.responses.parse(
                     text_format=response_format,
                     **create_kwargs,
                     **kwargs,
                 )
+                return parsed
             create_kwargs["text"] = build_responses_text_format(response_format)
         elif isinstance(response_format, dict):
             create_kwargs["text"] = {"format": response_format}
@@ -352,8 +395,8 @@ class BaseOpenAIProvider(AnyLLM):
         if params.container is not None:
             msg = "container requires a provider with a native Anthropic Messages API"
             raise NotImplementedError(msg)
-        if params.context_management is not None or params.betas:
-            msg = "context_management and betas require a provider with a native Anthropic Messages API"
+        if params.safeguards is not None or params.context_management is not None or params.betas:
+            msg = "safeguards, context_management and betas require a provider with a native Anthropic Messages API"
             raise NotImplementedError(msg)
         if params.stop_sequences:
             # The Completions bridge maps these to ``stop``; Responses has no equivalent, and

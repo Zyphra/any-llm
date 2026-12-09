@@ -12,6 +12,7 @@ from any_llm.types.messages import MessageResponse
 from any_llm.utils.messages_compat import (
     anthropic_client_kwargs,
     prepare_blocks_for_native_messages,
+    sampling_params_in_extra_body,
     stream_native_messages,
 )
 from any_llm.utils.structured_output import is_structured_output_type
@@ -86,6 +87,10 @@ class MetaProvider(BaseOpenAIProvider):
     _anthropic_client: AsyncAnthropic
 
     @override
+    def _owned_clients(self) -> list[object]:
+        return [self.client, self._anthropic_client]
+
+    @override
     def _init_client(self, api_key: str | None = None, api_base: str | None = None, **kwargs: Any) -> None:
         resolved_base = api_base or self.API_BASE
         self.client = AsyncOpenAI(base_url=resolved_base, api_key=api_key, **kwargs)
@@ -110,8 +115,8 @@ class MetaProvider(BaseOpenAIProvider):
         (documented to 400 on Messages) are rejected client-side instead of being forwarded
         to the Anthropic SDK or the Meta endpoint.
         """
-        if params.context_management is not None or params.betas:
-            msg = "context_management and betas are not supported by the Meta Messages API"
+        if params.safeguards is not None or params.context_management is not None or params.betas:
+            msg = "safeguards, context_management and betas are not supported by the Meta Messages API"
             raise NotImplementedError(msg)
 
         for param_name in _MESSAGES_UNSUPPORTED_PARAMS:
@@ -129,6 +134,7 @@ class MetaProvider(BaseOpenAIProvider):
             )
             native_kwargs["messages"] = prepare_blocks_for_native_messages(native_kwargs["messages"])
             native_kwargs.update(kwargs)
+            native_kwargs = sampling_params_in_extra_body(native_kwargs)
             if is_structured_output_type(params.output_format):
                 return await self._anthropic_client.messages.parse(output_format=params.output_format, **native_kwargs)
             message = await self._anthropic_client.messages.create(
@@ -140,6 +146,7 @@ class MetaProvider(BaseOpenAIProvider):
         api_kwargs.pop("stream", None)
         api_kwargs["messages"] = prepare_blocks_for_native_messages(api_kwargs["messages"])
         api_kwargs.update(kwargs)
+        api_kwargs = sampling_params_in_extra_body(api_kwargs)
 
         if params.stream:
             return self._stream_messages_async(**api_kwargs)

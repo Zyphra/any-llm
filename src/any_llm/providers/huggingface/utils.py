@@ -22,17 +22,24 @@ from any_llm.types.model import Model
 from any_llm.utils.reasoning import normalize_reasoning_from_provider_fields_and_xml_tags
 
 
-def _create_openai_chunk_from_huggingface_chunk(chunk: HuggingFaceChatCompletionStreamOutput) -> ChatCompletionChunk:
-    """Convert a HuggingFace streaming chunk to OpenAI ChatCompletionChunk format."""
+def _create_openai_chunk_from_huggingface_chunk(
+    chunk: HuggingFaceChatCompletionStreamOutput, *, chunk_id: str | None = None
+) -> ChatCompletionChunk:
+    """Convert a HuggingFace streaming chunk to OpenAI ChatCompletionChunk format.
 
-    chunk_id = f"chatcmpl-{uuid.uuid4()}"
+    ``chunk_id`` is the id of the whole stream: OpenAI clients group the chunks
+    of one completion by ``id``, so every chunk must reuse it. A direct
+    conversion without one keeps its own generated id.
+    """
+
+    chunk_id = chunk_id or f"chatcmpl-{uuid.uuid4()}"
     created = chunk.created
     model = chunk.model
 
     choices = []
     hf_choices = chunk.choices
 
-    for i, hf_choice in enumerate(hf_choices):
+    for hf_choice in hf_choices:
         hf_delta = hf_choice.delta
 
         delta_dict: dict[str, Any] = {}
@@ -43,7 +50,7 @@ def _create_openai_chunk_from_huggingface_chunk(chunk: HuggingFaceChatCompletion
         if hasattr(hf_delta, "reasoning"):
             delta_dict["reasoning"] = hf_delta.reasoning
 
-        normalize_reasoning_from_provider_fields_and_xml_tags(delta_dict)
+        normalize_reasoning_from_provider_fields_and_xml_tags(delta_dict, extract_unclosed_tags=False)
 
         openai_role = None
         if delta_dict.get("role"):
@@ -63,17 +70,19 @@ def _create_openai_chunk_from_huggingface_chunk(chunk: HuggingFaceChatCompletion
         if hf_delta.tool_calls:
             openai_tool_calls = []
             for idx, tc in enumerate(hf_delta.tool_calls):
-                tc_id = tc.id or f"call_{uuid.uuid4()}"
                 tc_index = tc.index if tc.index is not None else idx
                 func = tc.function
                 name = func.name if func else ""
                 arguments = func.arguments if func else ""
+                # OpenAI-style servers send the id and name only on a call's first delta. Later deltas must keep
+                # the id absent: clients join deltas by id, so an id minted for each one splits one call into several.
+                tc_id = tc.id or (f"call_{uuid.uuid4()}" if name else None)
 
                 openai_tool_calls.append(
                     ChoiceDeltaToolCall(
                         index=tc_index,
                         id=tc_id,
-                        type="function",
+                        type="function" if tc_id else None,
                         function=ChoiceDeltaToolCallFunction(
                             name=name,
                             arguments=arguments,
@@ -83,7 +92,7 @@ def _create_openai_chunk_from_huggingface_chunk(chunk: HuggingFaceChatCompletion
             delta.tool_calls = openai_tool_calls
 
         choice = ChunkChoice(
-            index=i,
+            index=hf_choice.index,
             delta=delta,
             finish_reason=cast(
                 "Literal['stop', 'length', 'tool_calls', 'content_filter', 'function_call'] | None",
@@ -120,9 +129,6 @@ def _convert_params(params: CompletionParams, **kwargs: dict[str, Any]) -> dict[
 
     result_kwargs: dict[str, Any] = kwargs.copy()
 
-    if params.reasoning_effort in ("auto", "none"):
-        params.reasoning_effort = None
-
     if params.response_format is not None:
         result_kwargs["response_format"] = type_to_response_format_param(response_format=params.response_format)  # type: ignore[arg-type]
 
@@ -132,6 +138,14 @@ def _convert_params(params: CompletionParams, **kwargs: dict[str, Any]) -> dict[
             exclude={"model_id", "messages", "response_format", "parallel_tool_calls"},
         )
     )
+
+    # `AsyncInferenceClient.chat_completion` has no `reasoning_effort` argument, but the
+    # router reads the field from the request body, so it travels through `extra_body`.
+    reasoning_effort = result_kwargs.pop("reasoning_effort", None)
+    if reasoning_effort not in (None, "auto", "none"):
+        extra_body = dict(result_kwargs.get("extra_body") or {})
+        extra_body["reasoning_effort"] = reasoning_effort
+        result_kwargs["extra_body"] = extra_body
 
     result_kwargs["model"] = params.model_id
     result_kwargs["messages"] = params.messages

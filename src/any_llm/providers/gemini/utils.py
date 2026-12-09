@@ -33,6 +33,7 @@ from any_llm.types.completion import (
     ImageContent,
     PromptTokensDetails,
     Reasoning,
+    ServerToolUsage,
     Usage,
 )
 from any_llm.types.model import Model
@@ -277,8 +278,14 @@ def _decode_base64(encoded_data: str, field_name: str, provider_name: str) -> by
         raise InvalidRequestError(msg, exc, provider_name) from exc
 
 
+def _nested_dict(block: dict[str, Any], key: str) -> dict[str, Any]:
+    """Return ``block[key]`` if it is a dict, else an empty dict, so a null or malformed payload fails validation."""
+    value = block.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def _convert_image_url_to_part(block: dict[str, Any], provider_name: str) -> types.Part:
-    url = block.get("image_url", {}).get("url")
+    url = _nested_dict(block, "image_url").get("url")
     if not isinstance(url, str) or not url:
         msg = "image_url.url is required for image content"
         raise InvalidRequestError(msg, provider_name=provider_name)
@@ -307,7 +314,8 @@ def _convert_input_audio_to_part(block: dict[str, Any], provider_name: str) -> t
 
 
 def _convert_file_to_part(block: dict[str, Any], provider_name: str) -> types.Part:
-    file_data = block.get("file", {}).get("file_data")
+    file = _nested_dict(block, "file")
+    file_data = file.get("file_data")
     if not isinstance(file_data, str) or not file_data:
         msg = "file.file_data is required for file content"
         raise InvalidRequestError(msg, provider_name=provider_name)
@@ -318,11 +326,29 @@ def _convert_file_to_part(block: dict[str, Any], provider_name: str) -> types.Pa
 
     # A provider-hosted file URI carries no extension, so the block's filename is the only
     # MIME hint available for a file referenced by URI, including one uploaded through the Files API.
-    filename = block.get("file", {}).get("filename")
+    filename = file.get("filename")
     guessed_type = mimetypes.guess_type(filename)[0] if isinstance(filename, str) and filename else None
     if guessed_type is None:
         guessed_type, _ = mimetypes.guess_type(file_data)
     return types.Part.from_uri(file_uri=file_data, mime_type=guessed_type or "application/octet-stream")
+
+
+def _convert_embedding_input(element: str | list[dict[str, Any]], provider_name: str) -> types.Content:
+    """Turn one embedding input (text, or content parts to fuse into one vector) into one Content."""
+    if isinstance(element, str):
+        return types.Content(parts=[types.Part(text=element)])
+    parts: list[types.Part] = []
+    for block in element:
+        block_type = block.get("type")
+        if block_type == "text":
+            parts.append(types.Part(text=block["text"]))
+        elif block_type == "image_url":
+            parts.append(_convert_image_url_to_part(block, provider_name))
+        elif block_type == "input_audio":
+            parts.append(_convert_input_audio_to_part(block, provider_name))
+        else:
+            parts.append(_convert_file_to_part(block, provider_name))
+    return types.Content(parts=parts)
 
 
 def _is_decodable_signature(signature: str) -> bool:
@@ -556,6 +582,14 @@ def _convert_messages(
             parts = _code_execution_parts(message)
             # The model's own text belongs in its turn, ahead of any function calls it made.
             content = message.get("content")
+            if isinstance(content, list) and not message.get("tool_calls"):
+                # OpenAI also accepts assistant content as a list of text and refusal parts. Gemini has no
+                # refusal part, so a refusal is replayed as the text the model said, in its place.
+                content = "".join(
+                    part["text"] if part.get("type") == "text" else part.get("refusal") or ""
+                    for part in content
+                    if part.get("type") in ("text", "refusal")
+                )
             has_text = isinstance(content, str) and content
             # Code execution parts already give the turn content, so it needs no empty text part.
             if has_text or not (parts or message.get("tool_calls")):
@@ -651,11 +685,13 @@ def _convert_messages(
 def _extract_function_response_media(
     content: list[Any], provider_name: str
 ) -> tuple[list[Any], list[types.FunctionResponsePart]]:
-    """Move data-URI media the API reads in a function response into parts, leaving a ``$ref`` in its place.
+    """Move data-URI media the API reads in a function response into parts, in order.
 
-    Inside the JSON response such media is only base64 text to the model. The ``$ref`` keeps each
-    item's position relative to the text around it. Anything else, including media given by URL
-    (which the API drops from a function response), stays in the response unchanged.
+    Inside the JSON response such media is only base64 text to the model. The parts carry no
+    ``display_name`` and the response no ``$ref`` to them: generateContent reads a blob's display name
+    only alongside server-side tools, so a ``$ref`` to one fails with 400 INVALID_ARGUMENT. Anything
+    else, including media given by URL (which the API drops from a function response), stays in the
+    response unchanged.
     """
     response: list[Any] = []
     media: list[types.FunctionResponsePart] = []
@@ -666,13 +702,9 @@ def _extract_function_response_media(
             continue
         field_name = "image_url.url" if block["type"] == "image_url" else "file.file_data"
         mime_type, raw_data = _parse_data_uri(data_uri, field_name, provider_name)
-        display_name = f"attachment-{len(media) + 1}"
         media.append(
-            types.FunctionResponsePart(
-                inline_data=types.FunctionResponseBlob(data=raw_data, mime_type=mime_type, display_name=display_name)
-            )
+            types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=raw_data, mime_type=mime_type))
         )
-        response.append({"$ref": display_name})
     return response, media
 
 
@@ -717,7 +749,8 @@ def _extract_usage_dict(response: types.GenerateContentResponse) -> dict[str, An
     in ``prompt_tokens`` and ``completion_tokens`` respectively. Audio and image
     output tokens stay inside ``completion_tokens`` and are broken out in its details;
     audio input tokens are broken out of ``prompt_tokens`` the same way, since Gemini
-    prices audio input above text.
+    prices audio input above text, and so are the cached ones out of ``cached_tokens``.
+    Google Search grounding queries are reported as ``server_tool_use.web_search_requests``.
 
     Reference: https://ai.google.dev/api/generate-content#UsageMetadata
     """
@@ -739,11 +772,30 @@ def _extract_usage_dict(response: types.GenerateContentResponse) -> dict[str, An
     input_audio_tokens = _tokens_by_modality(
         metadata.prompt_tokens_details, metadata.tool_use_prompt_tokens_details
     ).get(types.MediaModality.AUDIO)
+    cached_audio_tokens = _tokens_by_modality(metadata.cache_tokens_details).get(types.MediaModality.AUDIO)
     if metadata.cached_content_token_count or input_audio_tokens:
         usage["prompt_tokens_details"] = PromptTokensDetails(
-            cached_tokens=metadata.cached_content_token_count, audio_tokens=input_audio_tokens
+            cached_tokens=metadata.cached_content_token_count,
+            audio_tokens=input_audio_tokens,
+            cached_audio_tokens=cached_audio_tokens,
         )
+    if web_search_requests := _web_search_query_count(response):
+        usage["server_tool_use"] = ServerToolUsage(web_search_requests=web_search_requests)
     return usage
+
+
+def _web_search_query_count(response: types.GenerateContentResponse) -> int:
+    """Count the Google Search queries the model ran to ground its answer.
+
+    Gemini 3 bills each query, while earlier models bill one grounded prompt however many queries
+    it ran, so the count is reported as is and the per-prompt rule is left to the caller.
+    https://ai.google.dev/gemini-api/docs/pricing
+    """
+    return sum(
+        len(metadata.web_search_queries or [])
+        for candidate in response.candidates or []
+        if isinstance(metadata := candidate.grounding_metadata, types.GroundingMetadata)
+    )
 
 
 def _thought_signature_extra_content(part: types.Part) -> dict[str, Any] | None:

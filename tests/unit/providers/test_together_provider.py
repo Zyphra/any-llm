@@ -1,12 +1,16 @@
+import json
+from collections.abc import AsyncIterator
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 from together.types.chat import ChatCompletionChunk as TogetherChatCompletionChunk
 from together.types.chat.chat_completion_usage import ChatCompletionUsage as TogetherChatCompletionUsage
 
+from any_llm.exceptions import ProviderError, UnsupportedParameterError
 from any_llm.providers.together.utils import (
     _convert_together_response_to_chat_completion,
     _create_openai_chunk_from_together_chunk,
@@ -19,6 +23,7 @@ def make_together_chunk(
     content: str | None = None,
     role: str = "assistant",
     reasoning: str | None = None,
+    reasoning_content: str | None = None,
     tool_calls: list[Any] | None = None,
     finish_reason: str = "stop",
     usage: dict[str, Any] | None = None,
@@ -28,6 +33,7 @@ def make_together_chunk(
     delta_mock.content = content
     delta_mock.role = role
     delta_mock.reasoning = reasoning
+    delta_mock.reasoning_content = reasoning_content
     delta_mock.tool_calls = tool_calls
 
     choice_mock = Mock()
@@ -225,6 +231,22 @@ def test_create_openai_chunk_with_reasoning() -> None:
     assert result.choices[0].delta.content == "The answer is 42"
     assert result.choices[0].delta.reasoning is not None
     assert result.choices[0].delta.reasoning.content == "Let me think about this..."
+
+
+def test_create_openai_chunk_reads_reasoning_content() -> None:
+    together_chunk = make_together_chunk(content=None, reasoning_content="Let me think about this...")
+    result = _create_openai_chunk_from_together_chunk(together_chunk)
+
+    assert result.choices[0].delta.reasoning is not None
+    assert result.choices[0].delta.reasoning.content == "Let me think about this..."
+
+
+def test_create_openai_chunk_prefers_reasoning_over_reasoning_content() -> None:
+    together_chunk = make_together_chunk(content=None, reasoning="from reasoning", reasoning_content="from content")
+    result = _create_openai_chunk_from_together_chunk(together_chunk)
+
+    assert result.choices[0].delta.reasoning is not None
+    assert result.choices[0].delta.reasoning.content == "from reasoning"
 
 
 def test_create_openai_chunk_with_usage() -> None:
@@ -600,14 +622,14 @@ def test_together_convert_models_list_maps_to_openai_model() -> None:
     from any_llm.providers.together.together import TogetherProvider
 
     response = [
-        SimpleNamespace(
-            id="meta-llama/Llama-3.3-70B-Instruct-Turbo",
-            object="model",
-            created=1735689600,
-            organization="meta-llama",
-            type="chat",
-            context_length=131072,
-        )
+        {
+            "id": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            "object": "model",
+            "created": 1735689600,
+            "organization": "meta-llama",
+            "type": "chat",
+            "context_length": 131072,
+        }
     ]
 
     result = TogetherProvider._convert_list_models_response(response)
@@ -621,12 +643,13 @@ def test_together_convert_models_list_maps_to_openai_model() -> None:
     assert result[0].model_extra is not None
     assert result[0].model_extra["type"] == "chat"
     assert result[0].model_extra["context_length"] == 131072
+    assert result[0].context_window == 131072
 
 
 def test_together_convert_models_list_fills_missing_fields() -> None:
     from any_llm.providers.together.together import TogetherProvider
 
-    response = [SimpleNamespace(id="deepseek-ai/DeepSeek-V3", created=None, object=None, organization=None)]
+    response = [{"id": "deepseek-ai/DeepSeek-V3", "created": None, "object": None, "organization": None}]
 
     result = TogetherProvider._convert_list_models_response(response)
 
@@ -637,29 +660,54 @@ def test_together_convert_models_list_fills_missing_fields() -> None:
     assert result[0].owned_by == "together"
 
 
-@patch("any_llm.providers.together.together.together.AsyncTogether")
-def test_together_list_models_calls_client_and_passes_kwargs(mock_together_class: MagicMock) -> None:
+def make_list_models_provider(requests: list[httpx.Request]) -> Any:
     from any_llm.providers.together.together import TogetherProvider
 
-    mock_client = AsyncMock()
-    mock_client.models.list.return_value = [
-        SimpleNamespace(
-            id="Qwen/Qwen2.5-72B-Instruct-Turbo",
-            object="model",
-            created=1735689600,
-            organization="Qwen",
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": "Qwen/Qwen2.5-72B-Instruct-Turbo",
+                    "object": "model",
+                    "created": 1735689600,
+                    "organization": "Qwen",
+                }
+            ],
         )
-    ]
-    mock_together_class.return_value = mock_client
 
-    provider = TogetherProvider(api_key="test-api-key")
-    result = provider.list_models(dedicated=True)
+    return TogetherProvider(
+        api_key="test-api-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
 
-    mock_client.models.list.assert_called_once_with(dedicated=True)
+
+@pytest.mark.asyncio
+async def test_together_list_models_reads_the_serverless_catalog() -> None:
+    requests: list[httpx.Request] = []
+    provider = make_list_models_provider(requests)
+
+    result = await provider.alist_models()
+
+    assert len(requests) == 1
+    assert requests[0].method == "GET"
+    assert requests[0].url == "https://api.together.ai/v1/models"
     assert len(result) == 1
     assert isinstance(result[0], Model)
     assert result[0].id == "Qwen/Qwen2.5-72B-Instruct-Turbo"
     assert result[0].owned_by == "Qwen"
+
+
+@pytest.mark.asyncio
+async def test_together_list_models_sends_kwargs_as_query_and_request_options() -> None:
+    requests: list[httpx.Request] = []
+    provider = make_list_models_provider(requests)
+
+    await provider.alist_models(dedicated=True, extra_headers={"X-Trace": "abc"}, timeout=5.0)
+
+    assert requests[0].url.params["dedicated"] == "true"
+    assert requests[0].headers["X-Trace"] == "abc"
+    assert requests[0].extensions["timeout"]["read"] == 5.0
 
 
 @pytest.mark.asyncio
@@ -792,3 +840,190 @@ async def test_acompletion_accepts_prompt_cache_key() -> None:
         call_kwargs = mock_together.return_value.chat.completions.create.call_args[1]
         assert "prompt_cache_key" not in call_kwargs
         assert call_kwargs["extra_body"] == {"prompt_cache_key": "tenant-1"}
+
+
+def _mock_speech_client(mock_together: Mock, audio: bytes = b"RIFF-fake-wav") -> AsyncMock:
+    response = Mock()
+    response.read = AsyncMock(return_value=audio)
+    create = AsyncMock(return_value=response)
+    mock_together.return_value.audio.speech.create = create
+    return create
+
+
+@pytest.mark.asyncio
+async def test_speech_sends_model_input_voice_and_reads_bytes() -> None:
+    from any_llm.providers.together.together import TogetherProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.together.together.together.AsyncTogether") as mock_together:
+        create = _mock_speech_client(mock_together, audio=b"audio-bytes")
+        provider = TogetherProvider(api_key="test-api-key")
+
+        result = await provider._aspeech(
+            AudioSpeechParams(model_id="hexgrad/Kokoro-82M", input="Hello", voice="af_bella")
+        )
+
+    assert result == b"audio-bytes"
+    create.assert_awaited_once_with(model="hexgrad/Kokoro-82M", input="Hello", voice="af_bella")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["mp3", "wav"])
+async def test_speech_forwards_supported_response_format(response_format: str) -> None:
+    from any_llm.providers.together.together import TogetherProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.together.together.together.AsyncTogether") as mock_together:
+        create = _mock_speech_client(mock_together)
+        provider = TogetherProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(
+                model_id="hexgrad/Kokoro-82M",
+                input="Hello",
+                voice="af_bella",
+                response_format=response_format,  # type: ignore[arg-type]
+            )
+        )
+
+    assert create.call_args.kwargs["response_format"] == response_format
+
+
+@pytest.mark.asyncio
+async def test_speech_forwards_extra_kwargs_to_sdk() -> None:
+    from any_llm.providers.together.together import TogetherProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.together.together.together.AsyncTogether") as mock_together:
+        create = _mock_speech_client(mock_together)
+        provider = TogetherProvider(api_key="test-api-key")
+
+        await provider._aspeech(
+            AudioSpeechParams(model_id="cartesia/sonic", input="Bonjour", voice="friendly sidekick"),
+            language="fr",
+            sample_rate=24000,
+        )
+
+    assert create.call_args.kwargs["language"] == "fr"
+    assert create.call_args.kwargs["sample_rate"] == 24000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["opus", "aac", "flac", "pcm"])
+async def test_speech_rejects_formats_together_does_not_serve(response_format: str) -> None:
+    from any_llm.providers.together.together import TogetherProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.together.together.together.AsyncTogether") as mock_together:
+        create = _mock_speech_client(mock_together)
+        provider = TogetherProvider(api_key="test-api-key")
+
+        with pytest.raises(UnsupportedParameterError, match="response_format") as excinfo:
+            await provider._aspeech(
+                AudioSpeechParams(
+                    model_id="hexgrad/Kokoro-82M",
+                    input="Hello",
+                    voice="af_bella",
+                    response_format=response_format,  # type: ignore[arg-type]
+                )
+            )
+
+    assert response_format in str(excinfo.value)
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [("instructions", "Speak slowly"), ("speed", 1.5)])
+async def test_speech_rejects_instructions_and_speed(field: str, value: Any) -> None:
+    from any_llm.providers.together.together import TogetherProvider
+    from any_llm.types.audio import AudioSpeechParams
+
+    with patch("any_llm.providers.together.together.together.AsyncTogether") as mock_together:
+        create = _mock_speech_client(mock_together)
+        provider = TogetherProvider(api_key="test-api-key")
+
+        with pytest.raises(UnsupportedParameterError, match=field):
+            await provider._aspeech(
+                AudioSpeechParams(model_id="hexgrad/Kokoro-82M", input="Hello", voice="af_bella", **{field: value})
+            )
+
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected_url"),
+    [
+        ("https://api.together.ai/v1", "https://api.together.ai/v1/models"),
+        ("https://api.together.ai/v1/", "https://api.together.ai/v1/models"),
+        ("https://proxy.example/together", "https://proxy.example/together/v1/models"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_together_api_base_does_not_repeat_the_api_version(api_base: str, expected_url: str) -> None:
+    from any_llm.providers.together.together import TogetherProvider
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    provider = TogetherProvider(
+        api_key="test-api-key",
+        api_base=api_base,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    await provider.alist_models()
+
+    assert requests[0].url == expected_url
+
+
+def _together_sse_chunk(finish_reason: str | None, *, choices: bool = True) -> str:
+    choice = {"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": finish_reason}
+    chunk = {
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [choice] if choices else [],
+    }
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
+async def _together_completion_stream(*events: str) -> AsyncIterator[ChatCompletionChunk]:
+    from any_llm.providers.together.together import TogetherProvider
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(events))
+
+    provider = TogetherProvider(
+        api_key="test-api-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    result = await provider.acompletion(model="model", messages=[{"role": "user", "content": "Hi"}], stream=True)
+    async for chunk in result:
+        yield chunk
+
+
+@pytest.mark.asyncio
+async def test_stream_raises_when_it_ends_before_finish_reason() -> None:
+    stream = _together_completion_stream(_together_sse_chunk(None), _together_sse_chunk(None))
+
+    assert [(await anext(stream)).choices[0].delta.content for _ in range(2)] == ["Hi", "Hi"]
+    with pytest.raises(ProviderError, match=r"finish_reason for choice\(s\) \[0\]"):
+        await anext(stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        [_together_sse_chunk(None), _together_sse_chunk("stop")],
+        [_together_sse_chunk("stop"), _together_sse_chunk(None)],
+        [_together_sse_chunk("stop"), _together_sse_chunk(None, choices=False)],
+        [],
+    ],
+    ids=["finished", "choice-repeated-after-finish", "trailing-usage-only", "empty"],
+)
+async def test_stream_ends_normally(events: list[str]) -> None:
+    assert len([chunk async for chunk in _together_completion_stream(*events)]) == len(events)

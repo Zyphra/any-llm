@@ -1,16 +1,25 @@
 import dataclasses
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from azure.ai.inference.models import JsonSchemaFormat, ModelInfo
+from azure.ai.inference.models import JsonSchemaFormat, ModelInfo, StreamingChatCompletionsUpdate
 from azure.core.exceptions import HttpResponseError
 
-from any_llm.exceptions import MissingApiKeyError
-from any_llm.providers.azure.azure import AzureProvider
-from any_llm.providers.azure.utils import _convert_model_info_to_list, _convert_response_format
-from any_llm.types.completion import CompletionParams
+from any_llm.exceptions import MissingApiKeyError, ProviderError
+from any_llm.providers.azure.azure import _BLOCKED_REDIRECT_HEADERS, AzureProvider
+from any_llm.providers.azure.utils import (
+    _convert_model_info_to_list,
+    _convert_response_format,
+    _create_openai_chunk_from_azure_chunk,
+    _ToolCallIndexer,
+)
+from any_llm.types.completion import ChatCompletionMessageFunctionToolCall, CompletionParams
+from any_llm.types.messages import MessageDeltaEvent, MessageStopEvent
 from any_llm.types.model import Model
+from any_llm.utils.streaming import accumulate_chunks
 
 
 @contextmanager
@@ -81,6 +90,7 @@ async def test_azure_with_api_version() -> None:
                 endpoint=custom_endpoint,
                 credential=mock_azure_key_credential(api_key),
                 api_version="2025-04-01-preview",
+                blocked_redirect_headers=_BLOCKED_REDIRECT_HEADERS,
             )
 
 
@@ -197,6 +207,7 @@ async def test_azure_with_token_credential() -> None:
         mock_chat_client.assert_called_once_with(
             endpoint=custom_endpoint,
             credential=mock_credential,
+            blocked_redirect_headers=_BLOCKED_REDIRECT_HEADERS,
         )
 
         mock_client.complete.assert_called_once_with(
@@ -219,6 +230,7 @@ async def test_azure_token_credential_ignores_api_key() -> None:
         mock_chat_client.assert_called_once_with(
             endpoint=custom_endpoint,
             credential=mock_credential,
+            blocked_redirect_headers=_BLOCKED_REDIRECT_HEADERS,
         )
 
 
@@ -305,3 +317,244 @@ async def test_alist_models_propagates_http_response_error_for_unsupported_endpo
 
         with pytest.raises(HttpResponseError):
             await provider._alist_models()
+
+
+def _azure_stream_chunk(delta: dict[str, Any], finish_reason: str | None = None) -> StreamingChatCompletionsUpdate:
+    return StreamingChatCompletionsUpdate(
+        {
+            "id": "chatcmpl-1",
+            "created": 1,
+            "model": "gpt-4.1-nano",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason, "content_filter_results": {}}],
+        }
+    )
+
+
+def test_streamed_finish_reason_on_an_empty_delta_is_kept() -> None:
+    """Azure ends a stream with a chunk whose delta is empty and which carries the finish_reason."""
+    azure_chunk = _azure_stream_chunk({}, "stop")
+
+    chunk = _create_openai_chunk_from_azure_chunk(azure_chunk)
+
+    assert len(chunk.choices) == 1
+    assert chunk.choices[0].finish_reason == "stop"
+    assert chunk.choices[0].delta.content is None
+
+
+# Azure OpenAI's tool call stream: arguments arrive over several chunks, and only the last chunk,
+# whose delta is empty, carries the finish_reason.
+AZURE_TOOL_CALL_STREAM: list[dict[str, Any]] = [
+    {
+        "role": "assistant",
+        "tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+        ],
+    },
+    {"tool_calls": [{"index": 0, "function": {"arguments": '{"city": "Paris"}'}}]},
+]
+
+
+def _mock_azure_stream(mock_client: MagicMock) -> None:
+    async def stream() -> AsyncIterator[StreamingChatCompletionsUpdate]:
+        for delta in AZURE_TOOL_CALL_STREAM:
+            yield _azure_stream_chunk(delta)
+        yield _azure_stream_chunk({}, "tool_calls")
+
+    mock_client.complete = AsyncMock(side_effect=lambda **_: stream())
+
+
+@pytest.mark.asyncio
+async def test_streamed_tool_call_accumulates_with_its_finish_reason() -> None:
+    with patch("any_llm.providers.azure.azure.aio.ChatCompletionsClient") as mock_chat_client:
+        _mock_azure_stream(mock_chat_client.return_value)
+        provider = AzureProvider(api_key="test-key", api_base="https://test.example.com")
+
+        stream = await provider.acompletion(
+            model="gpt-4.1-nano", messages=[{"role": "user", "content": "Weather in Paris?"}], stream=True
+        )
+        assert isinstance(stream, AsyncIterator)
+        completion = accumulate_chunks([chunk async for chunk in stream])
+
+    assert completion.choices[0].finish_reason == "tool_calls"
+    tool_calls = completion.choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert isinstance(tool_calls[0], ChatCompletionMessageFunctionToolCall)
+    assert tool_calls[0].function.arguments == '{"city": "Paris"}'
+
+
+@pytest.mark.asyncio
+async def test_streamed_tool_call_completes_a_messages_stream_as_tool_use() -> None:
+    with patch("any_llm.providers.azure.azure.aio.ChatCompletionsClient") as mock_chat_client:
+        _mock_azure_stream(mock_chat_client.return_value)
+        provider = AzureProvider(api_key="test-key", api_base="https://test.example.com")
+
+        stream = await provider.amessages(
+            model="gpt-4.1-nano",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            max_tokens=64,
+            stream=True,
+        )
+        assert isinstance(stream, AsyncIterator)
+        events = [event async for event in stream]
+
+    assert isinstance(events[-1], MessageStopEvent)
+    assert isinstance(events[-2], MessageDeltaEvent)
+    assert events[-2].delta.stop_reason == "tool_use"
+
+
+def _mock_azure_deltas(mock_client: MagicMock, deltas: list[dict[str, Any]]) -> None:
+    async def stream() -> AsyncIterator[StreamingChatCompletionsUpdate]:
+        for delta in deltas:
+            yield _azure_stream_chunk(delta)
+        yield _azure_stream_chunk({}, "tool_calls")
+
+    mock_client.complete = AsyncMock(side_effect=lambda **_: stream())
+
+
+async def _stream_tool_calls(deltas: list[dict[str, Any]]) -> tuple[list[int], list[tuple[str, str]]]:
+    with patch("any_llm.providers.azure.azure.aio.ChatCompletionsClient") as mock_chat_client:
+        _mock_azure_deltas(mock_chat_client.return_value, deltas)
+        provider = AzureProvider(api_key="test-key", api_base="https://test.example.com")
+
+        stream = await provider.acompletion(
+            model="gpt-4.1-nano", messages=[{"role": "user", "content": "Weather and time?"}], stream=True
+        )
+        assert isinstance(stream, AsyncIterator)
+        chunks = [chunk async for chunk in stream]
+
+    indexes = [tc.index for chunk in chunks for tc in (chunk.choices[0].delta.tool_calls or [])]
+    tool_calls = accumulate_chunks(chunks).choices[0].message.tool_calls
+    assert tool_calls is not None
+    calls = []
+    for tc in tool_calls:
+        assert isinstance(tc, ChatCompletionMessageFunctionToolCall)
+        calls.append((tc.function.name, tc.function.arguments))
+    return indexes, calls
+
+
+@pytest.mark.asyncio
+async def test_parallel_tool_calls_without_a_wire_index_get_distinct_indexes() -> None:
+    deltas: list[dict[str, Any]] = [
+        {"tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": ""}}]},
+        {"tool_calls": [{"function": {"arguments": '{"city": "Paris"}'}}]},
+        {"tool_calls": [{"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": ""}}]},
+        {"tool_calls": [{"function": {"arguments": '{"tz": "CET"}'}}]},
+    ]
+
+    indexes, calls = await _stream_tool_calls(deltas)
+
+    assert indexes == [0, 0, 1, 1]
+    assert calls == [("get_weather", '{"city": "Paris"}'), ("get_time", '{"tz": "CET"}')]
+
+
+@pytest.mark.asyncio
+async def test_streamed_tool_call_keeps_the_wire_index() -> None:
+    """Both calls open in one chunk, then the first one continues: only the wire index says which."""
+    deltas: list[dict[str, Any]] = [
+        {
+            "tool_calls": [
+                {"index": 0, "id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": ""}},
+                {"index": 1, "id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": ""}},
+            ]
+        },
+        {"tool_calls": [{"index": 0, "function": {"arguments": '{"city": "Paris"}'}}]},
+        {"tool_calls": [{"index": 1, "function": {"arguments": '{"tz": "CET"}'}}]},
+    ]
+
+    indexes, calls = await _stream_tool_calls(deltas)
+
+    assert indexes == [0, 1, 0, 1]
+    assert calls == [("get_weather", '{"city": "Paris"}'), ("get_time", '{"tz": "CET"}')]
+
+
+def test_tool_call_indexer_continues_a_repeated_id_and_tracks_each_choice() -> None:
+    indexer = _ToolCallIndexer()
+
+    assert indexer.index_for(0, None) == 0
+    assert indexer.index_for(0, "call_a") == 0
+    assert indexer.index_for(0, "call_a") == 0
+    assert indexer.index_for(0, "call_b") == 1
+    assert indexer.index_for(0, None) == 1
+    assert indexer.index_for(1, "call_c") == 0
+    assert indexer.index_for(1, None) == 0
+
+
+def test_azure_clients_drop_the_api_key_header_when_a_redirect_changes_domain() -> None:
+    with (
+        patch("any_llm.providers.azure.azure.aio.ChatCompletionsClient") as mock_chat_client,
+        patch("any_llm.providers.azure.azure.aio.EmbeddingsClient") as mock_embeddings_client,
+    ):
+        AzureProvider(api_key="test-api-key", api_base="https://test.eu.models.ai.azure.com")
+
+    for mock_client in (mock_chat_client, mock_embeddings_client):
+        blocked = mock_client.call_args.kwargs["blocked_redirect_headers"]
+        assert "api-key" in blocked
+        assert "Authorization" in blocked
+
+
+def test_azure_keeps_caller_blocked_redirect_headers() -> None:
+    with (
+        patch("any_llm.providers.azure.azure.aio.ChatCompletionsClient") as mock_chat_client,
+        patch("any_llm.providers.azure.azure.aio.EmbeddingsClient"),
+    ):
+        AzureProvider(
+            api_key="test-api-key",
+            api_base="https://test.eu.models.ai.azure.com",
+            blocked_redirect_headers=["api-key"],
+        )
+
+    assert mock_chat_client.call_args.kwargs["blocked_redirect_headers"] == ["api-key"]
+
+
+def _azure_usage_only_chunk() -> StreamingChatCompletionsUpdate:
+    return StreamingChatCompletionsUpdate(
+        {
+            "id": "chatcmpl-1",
+            "created": 1,
+            "model": "gpt-4.1-nano",
+            "object": "chat.completion.chunk",
+            "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+
+async def _azure_completion_stream(chunks: list[StreamingChatCompletionsUpdate]) -> AsyncGenerator[Any]:
+    async def stream() -> AsyncIterator[StreamingChatCompletionsUpdate]:
+        for chunk in chunks:
+            yield chunk
+
+    with patch("any_llm.providers.azure.azure.aio.ChatCompletionsClient") as mock_chat_client:
+        mock_chat_client.return_value.complete = AsyncMock(side_effect=lambda **_: stream())
+        provider = AzureProvider(api_key="test-key", api_base="https://test.example.com")
+        result = await provider.acompletion(
+            model="gpt-4.1-nano", messages=[{"role": "user", "content": "Hello"}], stream=True
+        )
+        assert isinstance(result, AsyncIterator)
+        async for chunk in result:
+            yield chunk
+
+
+@pytest.mark.asyncio
+async def test_stream_raises_when_it_ends_before_finish_reason() -> None:
+    stream = _azure_completion_stream([_azure_stream_chunk({"content": "Hi"}), _azure_stream_chunk({"content": "Hi"})])
+
+    assert [(await anext(stream)).choices[0].delta.content for _ in range(2)] == ["Hi", "Hi"]
+    with pytest.raises(ProviderError, match=r"finish_reason for choice\(s\) \[0\]"):
+        await anext(stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [_azure_stream_chunk({"content": "Hi"}), _azure_stream_chunk({}, "stop")],
+        [_azure_stream_chunk({}, "stop"), _azure_stream_chunk({})],
+        [_azure_stream_chunk({}, "stop"), _azure_usage_only_chunk()],
+        [],
+    ],
+    ids=["finished", "choice-repeated-after-finish", "trailing-usage-only", "empty"],
+)
+async def test_stream_ends_normally(chunks: list[StreamingChatCompletionsUpdate]) -> None:
+    assert len([chunk async for chunk in _azure_completion_stream(chunks)]) == len(chunks)

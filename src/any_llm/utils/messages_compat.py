@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types import CacheCreation, CodeExecutionToolResultBlock, ServerToolUseBlock
+from pydantic import BaseModel
 
 from any_llm.exceptions import InvalidRequestError
 from any_llm.types.completion import ChatCompletionMessageFunctionToolCall
@@ -21,6 +22,7 @@ from any_llm.types.messages import (
     MessageStartEvent,
     MessageStopEvent,
     MessageUsage,
+    SignatureDelta,
     StopReason,
     TextBlock,
     TextDelta,
@@ -35,6 +37,55 @@ if TYPE_CHECKING:
 
     from any_llm.types.completion import ChatCompletion, ChatCompletionChunk, CompletionUsage
     from any_llm.types.messages import MessageContentBlock, MessagesParams, MessageStreamEvent
+
+BRIDGED_THINKING_SIGNATURE = "any-llm:bridged-thinking"
+"""The signature on a thinking block the bridge made from another provider's reasoning.
+
+Anthropic clients replay a thinking block only when it carries a signature, and replay an
+unsigned one as plain text, so a model would read its own earlier reasoning back as something
+it said. Nothing signs another provider's reasoning, so the bridge marks it with this value, and
+`without_bridged_thinking_signatures` turns it back into the empty signature it stands for
+before any provider sees the request.
+"""
+
+
+def without_bridged_thinking_signatures(messages: list[Any]) -> list[Any]:
+    """Return ``messages`` with each `BRIDGED_THINKING_SIGNATURE` replaced by an empty signature.
+
+    A block may be a dict or the model a response returned, since a caller can replay
+    ``response.content`` as it is; a marked one comes back as a dict either way. Messages and
+    blocks that need no change are returned as the same objects; the others are copied, so the
+    caller's dicts are never mutated.
+    """
+    prepared: list[Any] = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list) and any(_is_bridged_thinking(block) for block in content):
+            blocks = [_unmarked(block) if _is_bridged_thinking(block) else block for block in content]
+            message = {**message, "content": blocks}
+        prepared.append(message)
+    return prepared
+
+
+def _block_dict(block: Any) -> dict[str, Any] | None:
+    if isinstance(block, dict):
+        return block
+    if isinstance(block, BaseModel):
+        return block.model_dump(exclude_none=True)
+    return None
+
+
+def _is_bridged_thinking(block: Any) -> bool:
+    fields = _block_dict(block)
+    return (
+        fields is not None
+        and fields.get("type") == "thinking"
+        and fields.get("signature") == BRIDGED_THINKING_SIGNATURE
+    )
+
+
+def _unmarked(block: Any) -> dict[str, Any]:
+    return {**(_block_dict(block) or {}), "signature": ""}
 
 
 def _output_config_to_response_format(output_config: dict[str, Any]) -> dict[str, Any] | None:
@@ -410,12 +461,18 @@ def _convert_document_block_to_openai(block: dict[str, Any]) -> dict[str, Any]:
             msg = "document block base64 source carries no data"
             raise InvalidRequestError(msg)
         media_type = source.get("media_type", "application/pdf")
-        return {"type": "file", "file": {"file_data": f"data:{media_type};base64,{data}"}}
+        file_part: dict[str, Any] = {"file_data": f"data:{media_type};base64,{data}"}
+        # OpenAI Chat Completions rejects inline file_data that has no filename.
+        if media_type == "application/pdf":
+            file_part["filename"] = "document.pdf"
+        return {"type": "file", "file": file_part}
     url = source.get("url", "")
     if not url:
         msg = f"document block source carries no payload (source type {source_type!r})"
         raise InvalidRequestError(msg)
-    return {"type": "file", "file": {"file_data": url}}
+    # Anthropic URL documents are always PDFs. The filename carries that to backends that
+    # guess the MIME type, since the URL may have no extension.
+    return {"type": "file", "file": {"file_data": url, "filename": "document.pdf"}}
 
 
 def _flatten_document_content_source(content: Any) -> str:
@@ -490,7 +547,8 @@ def _convert_user_blocks_to_openai(
 ) -> list[dict[str, Any]]:
     """Convert Anthropic user content blocks to OpenAI format.
 
-    Handles tool_result blocks (→ role:tool messages) and content blocks (text, image).
+    Handles tool_result blocks (→ role:tool messages) and content blocks (text, image, document,
+    and search_result, which has no OpenAI part and is rendered as text).
 
     A tool result marked ``is_error`` has its text prefixed with ``Error: ``, unless it already
     starts with one, rather than carrying the flag as a message key. OpenAI has no field for it, the OpenAI SDK forwards unknown message
@@ -546,8 +604,12 @@ def _convert_user_blocks_to_openai(
             continue
         if block_type == "text":
             content_blocks.append({"type": "text", "text": block.get("text", "")})
+        elif block_type == "search_result":
+            content_blocks.append({"type": "text", "text": _render_tool_result_block_as_text(block)})
         elif block_type == "image":
             content_blocks.append(_convert_image_block_to_openai(block))
+        elif block_type == "document":
+            content_blocks.append(_convert_document_block_to_openai(block))
         else:
             content_blocks.append(block)
         content_marks.append(block.get("cache_control"))
@@ -792,7 +854,7 @@ def chat_completion_to_message_response(completion: ChatCompletion) -> MessageRe
     the last text part) on the text block. No text block is added to carry that signature alone,
     except the empty one a response with no other content gets anyway. Code execution items
     become ``server_tool_use`` and ``code_execution_tool_result`` blocks (see
-    ``_code_execution_blocks``).
+    ``_code_execution_blocks``). A normal ``stop`` with tool-use blocks requests tool execution.
     """
     content_blocks: list[MessageContentBlock] = []
     stop_reason: StopReason = "end_turn"
@@ -804,7 +866,9 @@ def chat_completion_to_message_response(completion: ChatCompletion) -> MessageRe
         text_signature = _google_extra_content(msg.extra_content).get("thought_signature")
 
         if msg.reasoning:
-            content_blocks.append(ThinkingBlock(type="thinking", thinking=msg.reasoning.content))
+            content_blocks.append(
+                ThinkingBlock(type="thinking", thinking=msg.reasoning.content, signature=BRIDGED_THINKING_SIGNATURE)
+            )
 
         content_blocks.extend(_code_execution_blocks(msg.extra_content))
 
@@ -834,6 +898,12 @@ def chat_completion_to_message_response(completion: ChatCompletion) -> MessageRe
                 )
 
         stop_reason = "refusal" if msg.refusal else _finish_reason_to_stop_reason(choice.finish_reason)
+        if (
+            stop_reason == "end_turn"
+            and choice.finish_reason == "stop"
+            and any(isinstance(block, ToolUseBlock) for block in content_blocks)
+        ):
+            stop_reason = "tool_use"
 
     if not content_blocks:
         content_blocks.append(_text_block("", text_signature))
@@ -902,12 +972,16 @@ class StreamingState:
         self.cache_creation_input_tokens: int | None = None
         self.cache_creation: CacheCreation | None = None
         self.stop_reason: StopReason | None = None
+        self.finished = False
+        """Whether a chunk carried a finish_reason, which a stream cut short never does."""
         self.tool_call_id: str | None = None
         self.tool_call_name: str | None = None
         self.tool_block_indexes: dict[int, int] = {}
         """Content block index of each open tool_use block, keyed by OpenAI ``tool_calls[].index``."""
         self.tool_call_blocks: dict[int, int] = {}
         """Content block index of every tool_use block of the message, open or closed, by the same key."""
+        self.tool_call_ids: dict[int, str] = {}
+        """Id of the call that owns each of those blocks, by the same key."""
         self.pending_text = ""
         """Text that arrived while tool_use blocks were open, emitted as a text block once they close."""
         self.pending_code_result: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
@@ -922,7 +996,8 @@ def chat_completion_chunk_to_message_stream_events(
     """Convert a ChatCompletionChunk to a list of MessageStreamEvents.
 
     This is stateful: it tracks the current content block index and type to emit
-    the correct lifecycle events (start/delta/stop).
+    the correct lifecycle events (start/delta/stop). A normal ``stop`` after tool-use blocks
+    requests tool execution, even when those blocks have already closed.
 
     Gemini state follows the non-streaming conversion where the event stream has room for it. A
     tool_use ``content_block_start`` carries the tool call's ``extra_content`` when the fragment
@@ -1086,17 +1161,27 @@ def chat_completion_chunk_to_message_stream_events(
     if delta.tool_calls:
         for tc in delta.tool_calls:
             # An id repeated on later fragments of the same tool call must not open a second block.
-            if tc.id and tc.index not in state.tool_call_blocks:
+            # Several converters number calls within a chunk, so separate calls can share an index;
+            # a different id that comes with a name is a new call, as in ``ChatCompletionAccumulator``.
+            is_new_call = tc.index not in state.tool_call_blocks or bool(
+                tc.id != state.tool_call_ids[tc.index] and tc.function and tc.function.name
+            )
+            if tc.id and is_new_call:
                 # Parallel tool calls share one tool_use section: only a text or thinking block
                 # is closed here, so a block stays open for every call still receiving arguments.
                 if state.current_block_type != "tool_use":
                     _close_current_block(state, events)
+                # The call this one replaces at its index can get no more fragments.
+                replaced_block = state.tool_block_indexes.pop(tc.index, None)
+                if replaced_block is not None:
+                    events.append(ContentBlockStopEvent(type="content_block_stop", index=replaced_block))
                 state.current_block_index += 1
                 state.current_block_type = "tool_use"
                 state.tool_call_id = tc.id
                 state.tool_call_name = tc.function.name if tc.function else ""
                 state.tool_block_indexes[tc.index] = state.current_block_index
                 state.tool_call_blocks[tc.index] = state.current_block_index
+                state.tool_call_ids[tc.index] = tc.id
                 events.append(
                     ContentBlockStartEvent(
                         type="content_block_start",
@@ -1122,10 +1207,13 @@ def chat_completion_chunk_to_message_stream_events(
                     )
 
     if choice.finish_reason:
+        state.finished = True
         _close_current_block(state, events)
         # OpenAI ends a streamed refusal with finish_reason="stop", which must not mask the refusal.
         if state.stop_reason != "refusal":
             state.stop_reason = _finish_reason_to_stop_reason(choice.finish_reason)
+            if choice.finish_reason == "stop" and state.tool_call_blocks:
+                state.stop_reason = "tool_use"
 
     return events
 
@@ -1141,6 +1229,15 @@ def close_open_blocks(
     a start and a stop, since nothing can be added to either any more.
     """
     events: list[ContentBlockStartEvent | ContentBlockDeltaEvent | ContentBlockStopEvent] = []
+    if state.current_block_type == "thinking":
+        # Anthropic streams a thinking block's signature as its last delta.
+        events.append(
+            ContentBlockDeltaEvent(
+                type="content_block_delta",
+                index=state.current_block_index,
+                delta=SignatureDelta(type="signature_delta", signature=BRIDGED_THINKING_SIGNATURE),
+            )
+        )
     if state.current_block_type is not None:
         open_indexes = sorted(state.tool_block_indexes.values()) or [state.current_block_index]
         state.tool_block_indexes.clear()
@@ -1293,6 +1390,24 @@ def anthropic_client_kwargs(client_args: dict[str, Any]) -> dict[str, Any]:
     """
     accepted = inspect.signature(AsyncAnthropic.__init__).parameters
     return {key: value for key, value in client_args.items() if key in accepted}
+
+
+_ANTHROPIC_SAMPLING_PARAMS = frozenset({"temperature", "top_p", "top_k"})
+
+
+def sampling_params_in_extra_body(api_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return Anthropic SDK message-method kwargs with the sampling parameters moved into ``extra_body``.
+
+    Anthropic SDK 1.x removed ``temperature``, ``top_p`` and ``top_k`` from its message methods,
+    so passing them raises ``TypeError``, while the API still honours them on models that predate
+    the change. Keys the caller already set in ``extra_body`` win, as they would over typed arguments.
+    """
+    sampling = {key: value for key, value in api_kwargs.items() if key in _ANTHROPIC_SAMPLING_PARAMS}
+    if not sampling:
+        return api_kwargs
+    converted = {key: value for key, value in api_kwargs.items() if key not in _ANTHROPIC_SAMPLING_PARAMS}
+    converted["extra_body"] = {**sampling, **(api_kwargs.get("extra_body") or {})}
+    return converted
 
 
 async def stream_native_messages(client: AsyncAnthropic, **kwargs: Any) -> AsyncIterator[MessageStreamEvent]:

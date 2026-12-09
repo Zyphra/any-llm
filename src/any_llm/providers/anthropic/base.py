@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 from typing_extensions import override
 
 from any_llm.any_llm import AnyLLM
-from any_llm.exceptions import BatchNotCompleteError, InvalidRequestError
+from any_llm.exceptions import BatchNotCompleteError, InvalidRequestError, ProviderError
 from any_llm.logging import logger
 from any_llm.types.batch import Batch, BatchRequestCounts, BatchResult, BatchResultError, BatchResultItem
 from any_llm.types.messages import (
@@ -25,7 +25,7 @@ from any_llm.types.messages import (
     MessageStopEvent,
     MessageStreamEvent,
 )
-from any_llm.utils.messages_compat import prepare_blocks_for_native_messages
+from any_llm.utils.messages_compat import prepare_blocks_for_native_messages, sampling_params_in_extra_body
 from any_llm.utils.structured_output import get_json_schema, is_structured_output_type, normalize_output_config
 
 MISSING_PACKAGES_ERROR = None
@@ -297,10 +297,22 @@ class BaseAnthropicProvider(AnyLLM, ABC):
         return _convert_models_list(response)
 
     async def _stream_completion_async(self, **kwargs: Any) -> AsyncIterator[ChatCompletionChunk]:
-        """Handle streaming completion - extracted to avoid generator issues."""
+        """Handle streaming completion. Extracted to avoid generator issues.
+
+        ``message_delta`` can carry a stop reason before the stream is finished. ``message_stop``
+        is the event that ends every complete Anthropic stream, so a connection that closes
+        without it is a cut-off response. Chunks already received are yielded first.
+        """
+        received_message_stop = False
         async with self.client.messages.stream(**kwargs) as anthropic_stream:
             async for event in anthropic_stream:
+                if event.type == "message_stop":
+                    received_message_stop = True
                 yield self._convert_completion_chunk_response(event, model_id=kwargs.get("model", "unknown"))
+
+        if not received_message_stop:
+            msg = "Completion stream ended before Anthropic sent message_stop."
+            raise ProviderError(msg, provider_name=self.PROVIDER_NAME)
 
     @override
     async def _acompletion(
@@ -343,6 +355,13 @@ class BaseAnthropicProvider(AnyLLM, ABC):
         if betas:
             api_kwargs["betas"] = betas
         api_kwargs.update(kwargs)
+        # No anthropic release types `safeguards` yet, so it rides the body rather than
+        # the call's own keywords, which the SDK rejects as unexpected. A value the caller
+        # set in extra_body still wins, as it does for inference_geo below.
+        safeguards = api_kwargs.pop("safeguards", None)
+        if safeguards is not None:
+            api_kwargs["extra_body"] = {"safeguards": safeguards, **(api_kwargs.get("extra_body") or {})}
+        api_kwargs = sampling_params_in_extra_body(api_kwargs)
 
         # GA, beta, and Vertex resources have incompatible SDK method overloads.
         # Keep the dynamic boundary here rather than duplicating request handling.
@@ -357,8 +376,8 @@ class BaseAnthropicProvider(AnyLLM, ABC):
                 return self._stream_messages_async(use_beta=use_beta, **api_kwargs)
             if is_structured_output_type(params.output_format):
                 # The GA messages.parse() helper has no container parameter (still absent on
-                # anthropic 1.7), so this combination has to go through messages.create(); the beta
-                # helper does accept it. Re-check when #1370 moves the pin to anthropic>=1.
+                # anthropic 1.17), so this combination has to go through messages.create(); the beta
+                # helper does accept it.
                 if params.container is not None and not use_beta:
                     output_config = {
                         "format": {
@@ -369,6 +388,13 @@ class BaseAnthropicProvider(AnyLLM, ABC):
                     with _translating_nonstreaming_guard(self, params.max_tokens):
                         message = await messages_resource.create(output_config=cast("Any", output_config), **api_kwargs)
                     return self._convert_native_message_to_response(message)
+                if not use_beta and "inference_geo" in api_kwargs:
+                    # The GA messages.parse() helper has no inference_geo parameter either (anthropic
+                    # 1.17), so it rides the body; a value the caller set in extra_body still wins.
+                    api_kwargs["extra_body"] = {
+                        "inference_geo": api_kwargs.pop("inference_geo"),
+                        **(api_kwargs.get("extra_body") or {}),
+                    }
                 with _translating_nonstreaming_guard(self, params.max_tokens):
                     parsed = await messages_resource.parse(output_format=params.output_format, **api_kwargs)
                 return cast("ParsedMessage[Any] | ParsedBetaMessage[Any]", parsed)
@@ -390,7 +416,10 @@ class BaseAnthropicProvider(AnyLLM, ABC):
     async def _stream_messages_async(
         self, *, use_beta: bool = False, **kwargs: Any
     ) -> AsyncIterator[MessageStreamEvent]:
-        """Stream Anthropic Messages API and yield SDK event types directly."""
+        """Stream Anthropic Messages API and yield SDK event types directly.
+
+        As in ``_stream_completion_async``, a stream without ``message_stop`` was cut off.
+        """
         event_types: dict[str, type[MessageStreamEvent]] = {
             "message_start": MessageStartEvent,
             "message_delta": MessageDeltaEvent,
@@ -402,11 +431,18 @@ class BaseAnthropicProvider(AnyLLM, ABC):
 
         messages_resource: Any = self.client.beta.messages if use_beta else self.client.messages
 
+        received_message_stop = False
         async with messages_resource.stream(**kwargs) as stream:
             async for event in stream:
+                if event.type == "message_stop":
+                    received_message_stop = True
                 event_model = event_types.get(event.type)
                 if event_model is not None:
                     yield event_model.model_validate(event, from_attributes=True)
+
+        if not received_message_stop:
+            msg = "Messages stream ended before Anthropic sent message_stop."
+            raise ProviderError(msg, provider_name=self.PROVIDER_NAME)
 
     @staticmethod
     def _convert_native_message_to_response(message: Message) -> MessageResponse:

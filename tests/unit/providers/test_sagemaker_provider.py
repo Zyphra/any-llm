@@ -1,5 +1,12 @@
+import json
+from typing import Any
+from unittest.mock import Mock, patch
+
+import pytest
+
+from any_llm.exceptions import UnsupportedParameterError
 from any_llm.providers.sagemaker.sagemaker import SagemakerProvider
-from any_llm.providers.sagemaker.utils import _convert_params
+from any_llm.providers.sagemaker.utils import _convert_params, _create_openai_chunk_from_sagemaker_chunk
 from any_llm.types.completion import CompletionParams
 
 
@@ -37,3 +44,284 @@ def test_convert_params_omits_unset_sampling_params() -> None:
 
     assert "temperature" not in result
     assert "top_p" not in result
+
+
+def _event(payload: dict[str, Any]) -> dict[str, Any]:
+    return {"PayloadPart": {"Bytes": json.dumps(payload).encode("utf-8")}}
+
+
+def test_stream_chunk_preserves_tool_call_delta() -> None:
+    event = _event(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        }
+    )
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    tool_calls = chunk.choices[0].delta.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].id == "call_1"
+    assert tool_calls[0].function is not None
+    assert tool_calls[0].function.name == "get_weather"
+    assert tool_calls[0].function.arguments == '{"city": "Paris"}'
+
+
+def test_stream_chunk_argument_fragment_and_tool_calls_finish_reason() -> None:
+    fragment = _event({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"Paris"}'}}]}}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(fragment, "m")
+    assert chunk is not None
+    tool_calls = chunk.choices[0].delta.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].id is None
+    assert tool_calls[0].function is not None
+    assert tool_calls[0].function.arguments == '"Paris"}'
+
+    final = _event({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    last = _create_openai_chunk_from_sagemaker_chunk(final, "m")
+    assert last is not None
+    assert last.choices[0].finish_reason == "tool_calls"
+    assert last.choices[0].delta.tool_calls is None
+
+
+def test_stream_chunk_without_function_keeps_index() -> None:
+    event = _event({"choices": [{"delta": {"tool_calls": [{"id": "call_2"}]}}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    tool_calls = chunk.choices[0].delta.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].index == 0
+    assert tool_calls[0].function is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("length", "length"), ("tool_calls", "tool_calls"), ("stop", "stop"), ("content_filter", "stop"), (None, None)],
+)
+def test_stream_chunk_maps_choices_finish_reason(raw: str | None, expected: str | None) -> None:
+    event = _event({"choices": [{"delta": {"content": "hi"}, "finish_reason": raw}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    assert chunk.choices[0].finish_reason == expected
+    assert chunk.choices[0].delta.content == "hi"
+    assert chunk.choices[0].delta.tool_calls is None
+
+
+def test_stream_chunk_preserves_nonzero_tool_call_index() -> None:
+    event = _event({"choices": [{"delta": {"tool_calls": [{"index": 2, "function": {"arguments": "{}"}}]}}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    tool_calls = chunk.choices[0].delta.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].index == 2
+
+
+def test_stream_chunk_keeps_supplied_tool_call_type_without_function() -> None:
+    event = _event({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_3", "type": "function"}]}}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    tool_calls = chunk.choices[0].delta.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].type == "function"
+    assert tool_calls[0].function is None
+
+
+def test_stream_chunk_tool_call_type_is_none_without_type_or_function() -> None:
+    event = _event({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_4"}]}}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    tool_calls = chunk.choices[0].delta.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].type is None
+
+
+def test_stream_chunk_is_finished_keeps_tool_calls_finish_reason() -> None:
+    event = _event({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "is_finished": True})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    assert chunk.choices[0].finish_reason == "tool_calls"
+
+
+def test_stream_chunk_is_finished_defaults_to_stop() -> None:
+    event = _event({"token": {"text": "done"}, "is_finished": True})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    assert chunk.choices[0].finish_reason == "stop"
+
+
+def test_stream_chunk_uses_payload_id_and_created() -> None:
+    event = _event({"id": "chatcmpl-abc", "created": 1700000000, "choices": [{"delta": {"content": "hi"}}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    assert chunk.id == "chatcmpl-abc"
+    assert chunk.created == 1700000000
+
+
+def test_stream_chunk_falls_back_to_generated_id_and_created() -> None:
+    event = _event({"choices": [{"delta": {"content": "hi"}}]})
+    chunk = _create_openai_chunk_from_sagemaker_chunk(event, "m")
+    assert chunk is not None
+    assert chunk.id.startswith("chatcmpl-")
+    assert chunk.created > 0
+
+
+def test_convert_params_keeps_system_messages_in_messages() -> None:
+    """The OpenAI chat schema served by SageMaker containers reads system prompts from `messages` only."""
+    messages = [
+        {"role": "system", "content": "Answer in French."},
+        {"role": "user", "content": "hi"},
+        {"role": "system", "content": "Be brief."},
+    ]
+    result = _convert_params(CompletionParams(model_id="model-id", messages=messages), {})
+
+    assert result["messages"] == messages
+    assert "system" not in result
+
+
+@pytest.mark.parametrize(("encoding_format", "expected"), [("float", [0.25, -0.5]), ("base64", "AACAPgAAAL8=")])
+def test_embedding_applies_encoding_format(encoding_format: str, expected: list[float] | str) -> None:
+    mock_client = Mock()
+    mock_client.invoke_endpoint.return_value = {
+        "Body": Mock(read=Mock(return_value=json.dumps({"embedding": [0.25, -0.5]})))
+    }
+
+    with patch("any_llm.providers.sagemaker.sagemaker.boto3") as mock_boto3:
+        mock_boto3.client.return_value = mock_client
+        provider = SagemakerProvider()
+        response = provider._embedding("my-endpoint", "hi", encoding_format=encoding_format)
+
+    assert json.loads(mock_client.invoke_endpoint.call_args.kwargs["Body"]) == {"inputs": "hi"}
+    assert response.data[0].embedding == expected
+
+
+def test_embedding_rejects_unknown_encoding_format() -> None:
+    mock_client = Mock()
+
+    with patch("any_llm.providers.sagemaker.sagemaker.boto3") as mock_boto3:
+        mock_boto3.client.return_value = mock_client
+        provider = SagemakerProvider()
+        with pytest.raises(UnsupportedParameterError, match="encoding_format='int8'"):
+            provider._embedding("my-endpoint", "hi", encoding_format="int8")
+
+    mock_client.invoke_endpoint.assert_not_called()
+
+
+def _stream_with_body(parts: list[bytes], **params: Any) -> tuple[list[Any], dict[str, Any]]:
+    """Run a streaming completion against a mocked runtime; return the chunks and the request body."""
+    with patch.object(SagemakerProvider, "_verify_and_set_api_key", return_value=None), patch("boto3.client"):
+        provider = SagemakerProvider()
+    provider.client.invoke_endpoint_with_response_stream.return_value = {
+        "Body": [{"PayloadPart": {"Bytes": part}} for part in parts]
+    }
+
+    result = provider._completion(
+        CompletionParams(model_id="model-id", messages=[{"role": "user", "content": "hi"}], stream=True, **params)
+    )
+    chunks = list(result)
+    body = json.loads(provider.client.invoke_endpoint_with_response_stream.call_args.kwargs["Body"])
+    return chunks, body
+
+
+def test_stream_request_body_asks_the_container_to_stream() -> None:
+    _, body = _stream_with_body([], stream_options={"include_usage": True})
+
+    assert body["stream"] is True
+    assert body["stream_options"] == {"include_usage": True}
+
+
+def test_stream_parses_server_sent_events_split_across_payload_parts() -> None:
+    chunks, _ = _stream_with_body(
+        [
+            b'data: {"choices": [{"index": 0, "delta": {"content": "Good"}}]}\n\ndata: {"choices": [{"ind',
+            b'ex": 0, "delta": {"content": " day"}, "finish_reason": "stop"}]}\n\n',
+            b'data: {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Good day"
+    assert chunks[1].choices[0].finish_reason == "stop"
+    assert chunks[-1].usage is not None
+    assert chunks[-1].usage.total_tokens == 5
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [b'{"outputs": [{"text": "a"}]}\n{"outputs": [{"text": "b"}]}\n'],
+        [b'{"outputs": ', b'[{"text": "a"}]}\n{"outputs": [{"text": "b"}]}'],
+        [b'{"outputs": [{"text": "a"}]}', b'{"outputs": [{"text": "b"}]}'],
+    ],
+)
+def test_stream_parses_json_lines(parts: list[bytes]) -> None:
+    chunks, _ = _stream_with_body(parts)
+
+    assert [chunk.choices[0].delta.content for chunk in chunks] == ["a", "b"]
+
+
+@pytest.mark.parametrize("separator", [b"", b" ", b"\n"])
+def test_stream_consumes_every_object_at_any_payload_boundary(separator: bytes) -> None:
+    first = '{"generated_text":"café"}'.encode()
+    second = b'{"generated_text":"b"}'
+    stream = first + separator + second
+
+    for boundary in range(len(stream) + 1):
+        chunks, _ = _stream_with_body([stream[:boundary], stream[boundary:]])
+        assert [chunk.choices[0].delta.content for chunk in chunks] == ["café", "b"], boundary
+
+
+@pytest.mark.parametrize("terminated", [False, True])
+def test_stream_rejects_oversized_messages(terminated: bool) -> None:
+    # Exercise both a growing unfinished message and a complete record in one PayloadPart.
+    prefix = b'{"generated_text":"'
+    content = "é".encode() * (512 * 1024)
+    parts = [prefix + content + b'"}\n'] if terminated else [prefix, content]
+
+    with pytest.raises(ValueError, match=r"SageMaker stream message exceeds .* bytes"):
+        _stream_with_body(parts)
+
+
+def test_stream_limit_applies_to_each_object_in_a_payload_part() -> None:
+    content = b"a" * (600 * 1024)
+    record = b'{"generated_text":"' + content + b'"}'
+
+    chunks, _ = _stream_with_body([record + record])
+
+    assert [len(chunk.choices[0].delta.content) for chunk in chunks] == [len(content), len(content)]
+
+
+def test_stream_resumes_after_malformed_lines_and_ignores_incomplete_eof() -> None:
+    chunks, _ = _stream_with_body([b'data: n/a\n{"generated_text":"ok"}{"generated_text":'])
+
+    assert [chunk.choices[0].delta.content for chunk in chunks] == ["ok"]
+
+
+def test_stream_parses_server_sent_events_without_a_space_after_data() -> None:
+    chunks, _ = _stream_with_body([b'data:{"generated_text":"ok"}\n\n'])
+
+    assert [chunk.choices[0].delta.content for chunk in chunks] == ["ok"]
+
+
+def test_stream_skips_a_record_that_is_not_valid_utf8() -> None:
+    chunks, _ = _stream_with_body([b'{"generated_text":"\xff"}\n{"generated_text":"ok"}\n'])
+
+    assert [chunk.choices[0].delta.content for chunk in chunks] == ["ok"]
+
+
+@pytest.mark.parametrize("payload", [b"not json", b"[1, 2]", b"data: [DONE]"])
+def test_chunk_conversion_ignores_payloads_that_are_not_json_objects(payload: bytes) -> None:
+    assert _create_openai_chunk_from_sagemaker_chunk({"PayloadPart": {"Bytes": payload}}, model="model-id") is None

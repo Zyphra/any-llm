@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 
 from any_llm.any_llm import AnyLLM
 from any_llm.exceptions import ProviderError, UnsupportedParameterError
+from any_llm.types.completion import Embedding, Usage
 from any_llm.utils.embedding import apply_encoding_format, pop_encoding_format
 from any_llm.utils.structured_output import get_json_schema, is_structured_output_type
 
@@ -41,6 +43,12 @@ REASONING_EFFORT_TO_THINKING_BUDGETS = {
     "xhigh": 32768,
     "max": 32768,
 }
+
+# Cohere's documented per-request limit on `texts` for the v2 embed endpoint.
+_MAX_TEXTS_PER_EMBED = 96
+# Batches in flight at once. The v1 client batches through its default ThreadPoolExecutor(64), so
+# that is the concurrency its own callers get; AsyncClientV2.embed batches not at all.
+_MAX_CONCURRENT_EMBEDS = 64
 
 
 class CohereProvider(AnyLLM):
@@ -79,6 +87,13 @@ class CohereProvider(AnyLLM):
             exclude_none=True,
             exclude={"model_id", "messages", "response_format", "stream", "stream_options", "reasoning_effort"},
         )
+        # Cohere's chat endpoint names these differently from the OpenAI parameters CompletionParams uses.
+        if (stop := converted_params.pop("stop", None)) is not None:
+            converted_params["stop_sequences"] = [stop] if isinstance(stop, str) else stop
+        if (top_p := converted_params.pop("top_p", None)) is not None:
+            converted_params["p"] = top_p
+        if (max_completion_tokens := converted_params.pop("max_completion_tokens", None)) is not None:
+            converted_params["max_tokens"] = max_completion_tokens
         if params.reasoning_effort != "auto":
             if params.reasoning_effort is None or params.reasoning_effort == "none":
                 converted_params["thinking"] = {"type": "disabled"}
@@ -146,9 +161,55 @@ class CohereProvider(AnyLLM):
     ) -> CreateEmbeddingResponse:
         encoding_format = pop_encoding_format(kwargs, self.PROVIDER_NAME)
         embedding_kwargs = self._convert_embedding_params(inputs, **kwargs)
-        result = await self.client.embed(model=model, **embedding_kwargs)
-        response_data = {"model": model, "result": result}
-        return apply_encoding_format(self._convert_embedding_response(response_data), encoding_format)
+        texts = embedding_kwargs.pop("texts")
+        # The v1 client exposes `batching=False` to send one request, so keep that escape hatch; the
+        # v2 client would reject the kwarg.
+        batching = embedding_kwargs.pop("batching", True)
+        # The v2 embed endpoint rejects more than 96 texts per request, and AsyncClientV2.embed does
+        # not split them the way the v1 client does. Like that client, a request carrying images is
+        # not split, since each image would otherwise be embedded once per batch, and an image-only
+        # request has no texts to split.
+        if (
+            batching is not False
+            and isinstance(texts, list)
+            and len(texts) > _MAX_TEXTS_PER_EMBED
+            and not embedding_kwargs.get("images")
+        ):
+            batches: list[Any] = [
+                texts[i : i + _MAX_TEXTS_PER_EMBED] for i in range(0, len(texts), _MAX_TEXTS_PER_EMBED)
+            ]
+        else:
+            batches = [texts]
+        semaphore = asyncio.Semaphore(_MAX_CONCURRENT_EMBEDS)
+
+        async def embed_batch(batch: Any) -> Any:
+            async with semaphore:
+                return await self.client.embed(model=model, texts=batch, **embedding_kwargs)
+
+        tasks = [asyncio.ensure_future(embed_batch(batch)) for batch in batches]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            # gather leaves the remaining batches running when one fails.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        responses = [self._convert_embedding_response({"model": model, "result": result}) for result in results]
+        response = responses[0]
+        if len(responses) > 1:
+            vectors = [item.embedding for part in responses for item in part.data]
+            prompt_tokens = sum(part.usage.prompt_tokens for part in responses)
+            response = response.model_copy(
+                update={
+                    "data": [
+                        Embedding(embedding=vector, index=index, object="embedding")
+                        for index, vector in enumerate(vectors)
+                    ],
+                    "usage": Usage(prompt_tokens=prompt_tokens, total_tokens=prompt_tokens),
+                }
+            )
+        return apply_encoding_format(response, encoding_format)
 
     @staticmethod
     @override
@@ -186,18 +247,25 @@ class CohereProvider(AnyLLM):
     async def _stream_completion_async(
         self, model: str, messages: list[dict[str, Any]], *, thinking_from_reasoning_effort: bool, **kwargs: Any
     ) -> AsyncIterator[ChatCompletionChunk]:
+        """Yields completion chunks and raises if the stream closes before message-end."""
         cohere_stream = self.client.chat_stream(
             model=model,
             messages=messages,  # type: ignore[arg-type]
             **kwargs,
         )
 
+        saw_message_end = False
         try:
             async for chunk in cohere_stream:
+                if chunk.type == "message-end":
+                    saw_message_end = True
                 yield self._convert_completion_chunk_response(chunk, model=model)
         except cohere.BadRequestError as e:
             self._raise_if_thinking_unsupported(e, thinking_from_reasoning_effort)
             raise
+        if not saw_message_end:
+            msg = "Completion stream ended before Cohere sent message-end."
+            raise ProviderError(msg, provider_name=self.PROVIDER_NAME)
 
     def _raise_if_thinking_unsupported(
         self, error: cohere.BadRequestError, thinking_from_reasoning_effort: bool

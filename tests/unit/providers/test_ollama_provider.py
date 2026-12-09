@@ -3,6 +3,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -11,12 +12,22 @@ import pytest
 from ollama import ChatResponse as OllamaChatResponse
 from ollama import Message as OllamaMessage
 
+from any_llm.exceptions import InvalidRequestError, ProviderError
 from any_llm.providers.ollama.ollama import OllamaProvider
 from any_llm.providers.ollama.utils import (
     _create_chat_completion_from_ollama_response,
     _create_openai_chunk_from_ollama_chunk,
 )
-from any_llm.types.completion import ChatCompletion, CompletionParams
+from any_llm.types.completion import ChatCompletion, ChatCompletionChunk, CompletionParams
+
+
+async def _completed_stream() -> AsyncIterator[OllamaChatResponse]:
+    yield OllamaChatResponse(
+        model="llama3.1",
+        message=OllamaMessage(role="assistant", content=""),
+        done=True,
+        done_reason="stop",
+    )
 
 
 @pytest.mark.asyncio
@@ -38,10 +49,6 @@ async def test_completion_converts_output_token_limits_to_num_predict(
     num_predict: int | None,
     expected_num_predict: int | None,
 ) -> None:
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     provider_kwargs = {} if num_predict is None else {"num_predict": num_predict}
     params = CompletionParams(
         model_id="llama3.1",
@@ -54,7 +61,7 @@ async def test_completion_converts_output_token_limits_to_num_predict(
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter() if stream else Mock())
+        provider.client.chat = AsyncMock(return_value=_completed_stream() if stream else Mock())
 
         if stream:
             result = await provider._acompletion(params, **provider_kwargs)
@@ -72,6 +79,37 @@ async def test_completion_converts_output_token_limits_to_num_predict(
         assert options["num_predict"] == expected_num_predict
     assert "max_tokens" not in options
     assert "max_completion_tokens" not in options
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("keep_alive", [0, "10m", None])
+async def test_keep_alive_is_passed_top_level(stream: bool, keep_alive: int | str | None) -> None:
+    """keep_alive is a request field in Ollama; inside options it is ignored."""
+    provider_kwargs = {} if keep_alive is None else {"keep_alive": keep_alive}
+    params = CompletionParams(
+        model_id="llama3.1",
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=stream,
+    )
+
+    with patch.object(OllamaProvider, "_init_client"):
+        provider = OllamaProvider(api_key=None)
+        provider.client = Mock()
+        provider.client.chat = AsyncMock(return_value=_completed_stream() if stream else Mock())
+
+        if stream:
+            result = await provider._acompletion(params, **provider_kwargs)
+            async for _ in result:  # type: ignore[union-attr]
+                pass
+        else:
+            with patch.object(OllamaProvider, "_convert_completion_response", return_value=Mock()):
+                await provider._acompletion(params, **provider_kwargs)
+
+        call_kwargs = provider.client.chat.call_args.kwargs
+
+    assert call_kwargs["keep_alive"] == keep_alive
+    assert "keep_alive" not in call_kwargs["options"]
 
 
 @pytest.mark.parametrize(
@@ -307,6 +345,30 @@ def test_create_chat_completion_preserves_timing_details() -> None:
     }
 
 
+@pytest.mark.parametrize(("prompt", "completion"), [(0, 0), (0, None), (None, 0)])
+def test_streaming_chunk_reports_explicit_zero_usage(prompt: int | None, completion: int | None) -> None:
+    chunk = OllamaChatResponse(
+        model="llama3.1",
+        done=True,
+        done_reason="stop",
+        prompt_eval_count=prompt,
+        eval_count=completion,
+        message=OllamaMessage(role="assistant", content=""),
+    )
+    usage = _create_openai_chunk_from_ollama_chunk(chunk).usage
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (0, 0, 0)
+
+
+def test_streaming_chunk_without_counts_or_timing_omits_usage() -> None:
+    chunk = OllamaChatResponse(
+        model="llama3.1",
+        done=False,
+        message=OllamaMessage(role="assistant", content="Hi"),
+    )
+    assert _create_openai_chunk_from_ollama_chunk(chunk).usage is None
+
+
 def test_streaming_chunk_preserves_timing_details() -> None:
     """Streaming usage keeps timing fields, including reported zero values."""
     chunk = OllamaChatResponse(
@@ -475,14 +537,10 @@ async def test_streaming_completion_passes_format_top_level() -> None:
     class TestOutput:
         name: str
 
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter())
+        provider.client.chat = AsyncMock(return_value=_completed_stream())
 
         result = await provider._acompletion(
             CompletionParams(
@@ -505,14 +563,10 @@ async def test_streaming_completion_passes_format_top_level() -> None:
 async def test_streaming_completion_translates_json_object_format() -> None:
     """Test that OpenAI-style {"type": "json_object"} is translated to "json" when streaming."""
 
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter())
+        provider.client.chat = AsyncMock(return_value=_completed_stream())
 
         result = await provider._acompletion(
             CompletionParams(
@@ -542,14 +596,10 @@ async def test_streaming_completion_passes_tools_top_level() -> None:
         }
     ]
 
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter())
+        provider.client.chat = AsyncMock(return_value=_completed_stream())
 
         result = await provider._acompletion(
             CompletionParams(
@@ -567,48 +617,42 @@ async def test_streaming_completion_passes_tools_top_level() -> None:
         assert "tools" not in call_kwargs.get("options", {})
 
 
-@pytest.mark.asyncio
-async def test_streaming_assigns_distinct_tool_call_indices() -> None:
-    """Ollama streams each tool call in its own chunk and the chunk converter
-    stamps every tool-call delta with index=0. When a model emits several tool
-    calls, a consumer that accumulates streaming deltas by index concatenates
-    the arguments of distinct calls into one invalid JSON string. The provider
-    must reassign a stream-global, monotonically increasing index so each tool
-    call stays in its own slot."""
-
-    def _make_chunk(name: str, arguments: dict[str, str]) -> Mock:
+def _make_stream_chunk(
+    *,
+    tool_name: str | None = None,
+    tool_arguments: dict[str, str] | None = None,
+    done: bool = False,
+    done_reason: str | None = None,
+) -> Mock:
+    message = Mock(spec=OllamaMessage)
+    message.content = None
+    message.role = "assistant"
+    message.thinking = None
+    message.tool_calls = None
+    if tool_name is not None:
         func = Mock()
-        func.name = name
-        func.arguments = arguments
+        func.name = tool_name
+        func.arguments = tool_arguments or {}
         tool_call = Mock()
         tool_call.function = func
-
-        message = Mock(spec=OllamaMessage)
-        message.content = None
-        message.role = "assistant"
-        message.thinking = None
         message.tool_calls = [tool_call]
 
-        chunk = Mock(spec=OllamaChatResponse)
-        chunk.message = message
-        chunk.created_at = None
-        chunk.model = "llama3.1"
-        chunk.done = False
-        chunk.done_reason = None
-        chunk.prompt_eval_count = None
-        chunk.eval_count = None
-        chunk.total_duration = None
-        chunk.load_duration = None
-        chunk.prompt_eval_duration = None
-        chunk.eval_duration = None
-        return chunk
+    chunk = Mock(spec=OllamaChatResponse)
+    chunk.message = message
+    chunk.created_at = None
+    chunk.model = "llama3.1"
+    chunk.done = done
+    chunk.done_reason = done_reason
+    chunk.prompt_eval_count = None
+    chunk.eval_count = None
+    chunk.total_duration = None
+    chunk.load_duration = None
+    chunk.prompt_eval_duration = None
+    chunk.eval_duration = None
+    return chunk
 
-    chunks = [
-        _make_chunk("find", {"query": "diode connected nmos"}),
-        _make_chunk("find", {"query": "5t nmos ota"}),
-        _make_chunk("find", {"query": "source follower"}),
-    ]
 
+async def _stream(chunks: list[Mock]) -> list[ChatCompletionChunk]:
     async def chunk_iter() -> AsyncIterator[Mock]:
         for chunk in chunks:
             yield chunk
@@ -621,18 +665,77 @@ async def test_streaming_assigns_distinct_tool_call_indices() -> None:
         result = await provider._acompletion(
             CompletionParams(
                 model_id="llama3.1",
-                messages=[{"role": "user", "content": "find three fixtures"}],
+                messages=[{"role": "user", "content": "weather in Paris?"}],
                 stream=True,
             ),
         )
+        return [chunk async for chunk in result]  # type: ignore[union-attr]
 
-        indices = []
-        async for chunk in result:  # type: ignore[union-attr]
-            for choice in chunk.choices:
-                for tool_call in choice.delta.tool_calls or []:
-                    indices.append(tool_call.index)
 
+async def _stream_finish_reasons(chunks: list[Mock]) -> list[str | None]:
+    return [choice.finish_reason for chunk in await _stream(chunks) for choice in chunk.choices]
+
+
+@pytest.mark.asyncio
+async def test_streaming_assigns_distinct_tool_call_indices() -> None:
+    """Ollama streams each tool call in its own chunk and the chunk converter
+    stamps every tool-call delta with index=0. When a model emits several tool
+    calls, a consumer that accumulates streaming deltas by index concatenates
+    the arguments of distinct calls into one invalid JSON string. The provider
+    must reassign a stream-global, monotonically increasing index so each tool
+    call stays in its own slot."""
+    streamed = await _stream(
+        [
+            _make_stream_chunk(tool_name="find", tool_arguments={"query": "diode connected nmos"}),
+            _make_stream_chunk(tool_name="find", tool_arguments={"query": "5t nmos ota"}),
+            _make_stream_chunk(tool_name="find", tool_arguments={"query": "source follower"}),
+            _make_stream_chunk(done=True, done_reason="stop"),
+        ]
+    )
+
+    indices = [
+        tool_call.index for chunk in streamed for choice in chunk.choices for tool_call in choice.delta.tool_calls or []
+    ]
     assert indices == [0, 1, 2], f"expected distinct per-call indices, got {indices}"
+
+
+@pytest.mark.asyncio
+async def test_streaming_reports_tool_calls_finish_reason_after_a_tool_call() -> None:
+    """Ollama ends a stream that called a tool with done_reason "stop" in a later chunk with no tool calls."""
+    finish_reasons = await _stream_finish_reasons(
+        [
+            _make_stream_chunk(tool_name="get_weather"),
+            _make_stream_chunk(done=True, done_reason="stop"),
+        ]
+    )
+
+    assert finish_reasons == [None, "tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_reports_tool_calls_finish_reason_on_the_tool_call_chunk() -> None:
+    finish_reasons = await _stream_finish_reasons(
+        [_make_stream_chunk(tool_name="get_weather", done=True, done_reason="stop")]
+    )
+
+    assert finish_reasons == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        ([_make_stream_chunk(done=True, done_reason="stop")], ["stop"]),
+        (
+            [_make_stream_chunk(tool_name="get_weather"), _make_stream_chunk(done=True, done_reason="length")],
+            [None, "length"],
+        ),
+    ],
+)
+async def test_streaming_rewrites_only_a_stop_that_follows_a_tool_call(
+    chunks: list[Mock], expected: list[str | None]
+) -> None:
+    assert await _stream_finish_reasons(chunks) == expected
 
 
 @pytest.mark.asyncio
@@ -718,14 +821,10 @@ async def test_reasoning_effort_auto_leaves_think_unset(reasoning_effort: str | 
 async def test_streaming_completion_passes_think_level_top_level() -> None:
     """Test that the leveled `think` is passed as a top-level kwarg to client.chat(), not in options."""
 
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter())
+        provider.client.chat = AsyncMock(return_value=_completed_stream())
 
         result = await provider._acompletion(
             CompletionParams(
@@ -752,16 +851,12 @@ def test_per_request_timeout_is_declared_unsupported() -> None:
 async def _sent_messages(messages: list[dict[str, Any]], stream: bool) -> list[dict[str, Any]]:
     """Run a completion against a mocked client and return the messages it received."""
 
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     params = CompletionParams(model_id="qwen3:0.6b", messages=messages, stream=stream)
 
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter() if stream else Mock())
+        provider.client.chat = AsyncMock(return_value=_completed_stream() if stream else Mock())
 
         if stream:
             result = await provider._acompletion(params)
@@ -869,6 +964,119 @@ async def test_tool_message_content_parts_are_flattened_to_text() -> None:
     )
 
     assert sent[1] == {"role": "tool", "content": "12:30", "tool_name": "get_time"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_data_url_image_is_sent_as_base64(stream: bool) -> None:
+    sent = await _sent_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe the image."},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                ],
+            }
+        ],
+        stream,
+    )
+
+    assert sent[0] == {"role": "user", "content": "Describe the image.", "images": [b"\x89PNG\r\n\x1a\n"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_tool_result_image_is_sent_with_the_tool_message(stream: bool) -> None:
+    """Ollama reads `images` on tool messages too, so a screenshot a tool returns must reach the model."""
+    sent = await _sent_messages(
+        [
+            {"role": "user", "content": "Take a screenshot."},
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "screenshot",
+                "content": [
+                    {"type": "text", "text": "screenshot attached"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                ],
+            },
+        ],
+        stream,
+    )
+
+    assert sent[1] == {
+        "role": "tool",
+        "content": "screenshot attached",
+        "tool_name": "screenshot",
+        "images": [b"\x89PNG\r\n\x1a\n"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "tool"])
+async def test_image_payload_naming_a_local_file_is_sent_as_given(
+    role: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Ollama SDK sends the contents of any image string that names an existing file, so a request could leak it."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "AAAA").write_bytes(b"local file contents")
+    sent_images: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent_images.extend(image for m in json.loads(request.content)["messages"] for image in m.get("images") or [])
+        return httpx.Response(
+            200,
+            json={
+                "model": "llama3.2",
+                "created_at": "2024-09-12T21:17:29.110811Z",
+                "message": {"role": "assistant", "content": ""},
+                "done": True,
+            },
+        )
+
+    message: dict[str, Any] = {
+        "role": role,
+        "content": [
+            {"type": "text", "text": "Describe the image."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+    }
+    if role == "tool":
+        message["tool_call_id"] = "call_1"
+
+    provider = OllamaProvider(api_base="http://ollama.test", transport=httpx.MockTransport(handle))
+    try:
+        await provider.acompletion(model="llama3.2", messages=[message])
+    finally:
+        await provider.client._client.aclose()
+
+    assert sent_images == ["AAAA"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "file", "file": {"filename": "cv.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}},
+        {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}},
+        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png,AAAA"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,/etc/hosts"}},
+    ],
+    ids=["pdf-file", "url-image", "audio", "empty-data-uri", "non-base64-data-uri", "invalid-base64-payload"],
+)
+async def test_content_ollama_cannot_send_is_refused(part: dict[str, Any], role: str, stream: bool) -> None:
+    """Ollama takes text and base64 images only, so dropping anything else answers as if nothing was attached."""
+    message: dict[str, Any] = {"role": role, "content": [{"type": "text", "text": "What is in the attachment?"}, part]}
+    if role == "tool":
+        message["tool_call_id"] = "call_1"
+
+    with pytest.raises(InvalidRequestError):
+        await _sent_messages([message], stream)
 
 
 @pytest.mark.asyncio
@@ -981,6 +1189,57 @@ async def test_completion_normalizes_sdk_done_reason(
         await provider.client._client.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_partial_chunk", [False, True])
+async def test_streaming_completion_raises_if_ollama_never_reports_done(has_partial_chunk: bool) -> None:
+    partial = {
+        "model": "llama3.2",
+        "message": {"role": "assistant", "content": "Half an answer"},
+        "done": False,
+    }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/chat"
+        assert json.loads(request.content)["stream"] is True
+        return httpx.Response(
+            200,
+            content=json.dumps(partial) + "\n" if has_partial_chunk else "",
+            headers={"content-type": "application/x-ndjson"},
+        )
+
+    provider = OllamaProvider(api_base="http://ollama.test", transport=httpx.MockTransport(handle))
+    try:
+        stream = await provider.acompletion(
+            model="llama3.2", messages=[{"role": "user", "content": "Hello"}], stream=True
+        )
+        assert isinstance(stream, AsyncIterator)
+        if has_partial_chunk:
+            chunk = await anext(stream)
+            assert chunk.choices[0].delta.content == "Half an answer"
+            assert chunk.choices[0].finish_reason is None
+        with pytest.raises(ProviderError, match="before Ollama sent done=true"):
+            await anext(stream)
+    finally:
+        await provider.client._client.aclose()
+
+
+def test_sync_streaming_completion_raises_if_ollama_never_reports_done() -> None:
+    async def chunk_iter() -> AsyncIterator[Mock]:
+        yield _make_stream_chunk()
+
+    with patch.object(OllamaProvider, "_init_client"):
+        provider = OllamaProvider(api_key=None)
+        provider.client = Mock()
+        provider.client.chat = AsyncMock(return_value=chunk_iter())
+
+        stream = provider.completion(model="llama3.1", messages=[{"role": "user", "content": "Hello"}], stream=True)
+        assert isinstance(stream, Iterator)
+        first = next(stream)
+        assert first.choices[0].finish_reason is None
+        with pytest.raises(ProviderError, match="before Ollama sent done=true"):
+            next(stream)
+
+
 @pytest.mark.parametrize("done_reason", [None, "load", "unload", "stop", "length"])
 def test_completion_normalization_preserves_tool_call_precedence(done_reason: str | None) -> None:
     response = OllamaChatResponse(
@@ -1037,10 +1296,6 @@ def test_convert_completion_params_keeps_explicit_num_ctx() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 async def test_completion_omits_num_ctx_when_unset(stream: bool) -> None:
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     params = CompletionParams(
         model_id="llama3.1",
         messages=[{"role": "user", "content": "Hello"}],
@@ -1050,7 +1305,7 @@ async def test_completion_omits_num_ctx_when_unset(stream: bool) -> None:
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter() if stream else Mock())
+        provider.client.chat = AsyncMock(return_value=_completed_stream() if stream else Mock())
 
         if stream:
             result = await provider._acompletion(params)
@@ -1068,10 +1323,6 @@ async def test_completion_omits_num_ctx_when_unset(stream: bool) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 async def test_completion_passes_explicit_num_ctx(stream: bool) -> None:
-    async def empty_async_iter() -> AsyncIterator[None]:
-        return
-        yield
-
     params = CompletionParams(
         model_id="llama3.1",
         messages=[{"role": "user", "content": "Hello"}],
@@ -1081,7 +1332,7 @@ async def test_completion_passes_explicit_num_ctx(stream: bool) -> None:
     with patch.object(OllamaProvider, "_init_client"):
         provider = OllamaProvider(api_key=None)
         provider.client = Mock()
-        provider.client.chat = AsyncMock(return_value=empty_async_iter() if stream else Mock())
+        provider.client.chat = AsyncMock(return_value=_completed_stream() if stream else Mock())
 
         if stream:
             result = await provider._acompletion(params, num_ctx=4096)
@@ -1169,3 +1420,46 @@ def test_ollama_created_at_invalid_raises(stream: bool) -> None:
     converter = _create_openai_chunk_from_ollama_chunk if stream else _create_chat_completion_from_ollama_response
     with pytest.raises(ValueError, match="Invalid isoformat string"):
         converter(response)
+
+
+@pytest.mark.asyncio
+async def test_streamed_chunks_share_one_id() -> None:
+    """OpenAI clients group a stream by id, so every chunk must reuse the stream's id."""
+
+    def _stream() -> AsyncIterator[OllamaChatResponse]:
+        async def _gen() -> AsyncIterator[OllamaChatResponse]:
+            for text in ("one", " two", " three"):
+                yield OllamaChatResponse(
+                    model="llama3.1",
+                    message=OllamaMessage(role="assistant", content=text),
+                    done=False,
+                )
+            yield OllamaChatResponse(
+                model="llama3.1",
+                message=OllamaMessage(role="assistant", content=""),
+                done=True,
+                done_reason="stop",
+            )
+
+        return _gen()
+
+    with patch.object(OllamaProvider, "_init_client"):
+        provider = OllamaProvider(api_key=None)
+        provider.client = Mock()
+
+        provider.client.chat = AsyncMock(return_value=_stream())
+        first = [
+            chunk
+            async for chunk in provider._stream_completion_async("qwen2.5:3b", [{"role": "user", "content": "hi"}])
+        ]
+        provider.client.chat = AsyncMock(return_value=_stream())
+        second = [
+            chunk
+            async for chunk in provider._stream_completion_async("qwen2.5:3b", [{"role": "user", "content": "hi"}])
+        ]
+
+    assert len(first) == 4
+    assert len({chunk.id for chunk in first}) == 1
+    assert first[0].id.startswith("chatcmpl-")
+    # Separate completions keep separate ids.
+    assert second[0].id != first[0].id

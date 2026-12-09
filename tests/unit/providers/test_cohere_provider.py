@@ -1,11 +1,23 @@
+import asyncio
+import json
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from cohere.types import Usage as CohereUsage
 from cohere.types import UsageTokens
+from cohere.v2.types import (
+    MessageEndV2ChatStreamResponse,
+    ToolCallDeltaV2ChatStreamResponse,
+    ToolCallEndV2ChatStreamResponse,
+    ToolCallStartV2ChatStreamResponse,
+    ToolPlanDeltaV2ChatStreamResponse,
+)
 from pydantic import BaseModel
 
+from any_llm import AnyLLM
 from any_llm.exceptions import ProviderError, UnsupportedParameterError
 from any_llm.providers.cohere.utils import (
     _convert_cohere_embedding_response,
@@ -14,6 +26,21 @@ from any_llm.providers.cohere.utils import (
     _patch_messages,
 )
 from any_llm.types.completion import CompletionParams, CreateEmbeddingResponse, ReasoningEffort
+from any_llm.utils.streaming import accumulate_chunks
+
+
+def _cohere_sse_client(*events: dict[str, object]) -> httpx.AsyncClient:
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v2/chat"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def _completed_cohere_stream() -> AsyncIterator[MessageEndV2ChatStreamResponse]:
+    yield MessageEndV2ChatStreamResponse.model_validate({"delta": {"finish_reason": "COMPLETE"}})
 
 
 def _mk_provider() -> Any:
@@ -47,11 +74,7 @@ async def test_stream_with_response_format_passes_to_chat_stream() -> None:
     response_format = {"type": "json_object"}
     provider = _mk_provider()
 
-    async def _stream() -> Any:
-        if False:
-            yield None
-
-    provider.client.chat_stream = Mock(return_value=_stream())
+    provider.client.chat_stream = Mock(return_value=_completed_cohere_stream())
     result = await provider._acompletion(
         CompletionParams(
             model_id="model-id",
@@ -62,7 +85,7 @@ async def test_stream_with_response_format_passes_to_chat_stream() -> None:
     )
     collected = [chunk async for chunk in result]
 
-    assert collected == []
+    assert [chunk.choices[0].finish_reason for chunk in collected] == ["stop"]
     provider.client.chat_stream.assert_called_once_with(
         model="model-id",
         messages=[{"role": "user", "content": "Hello"}],
@@ -91,6 +114,83 @@ async def test_streamed_chunks_carry_requested_model_id() -> None:
 
     assert len(collected) == 3
     assert {chunk.model for chunk in collected} == {"command-r7b-12-2024"}
+
+
+@pytest.mark.asyncio
+async def test_cohere_incomplete_stream_yields_partial_text_then_raises() -> None:
+    async with _cohere_sse_client(
+        {"type": "message-start", "id": "reply-1", "delta": {"message": {"role": "assistant"}}},
+        {"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": "partial"}}}},
+    ) as client:
+        provider = AnyLLM.create("cohere", api_key="test-api-key", httpx_client=client)
+        stream = await provider.acompletion(
+            model="command-a-03-2025", messages=[{"role": "user", "content": "Hi"}], stream=True
+        )
+
+        await anext(stream)
+        partial = await anext(stream)
+        assert partial.choices[0].delta.content == "partial"
+        assert partial.choices[0].finish_reason is None
+        with pytest.raises(ProviderError, match="stream ended before Cohere sent message-end") as error:
+            await anext(stream)
+        assert error.value.provider_name == "cohere"
+
+
+@pytest.mark.asyncio
+async def test_cohere_parallel_tool_stream_finishes_at_message_end() -> None:
+    events: list[dict[str, object]] = [
+        {"type": "message-start", "id": "reply-1", "delta": {"message": {"role": "assistant"}}},
+    ]
+    for index, city in enumerate(("Paris", "Madrid")):
+        tool_call = {"id": f"call-{index}", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+        arguments = {"function": {"arguments": json.dumps({"city": city})}}
+        events.extend(
+            [
+                {"type": "tool-call-start", "index": index, "delta": {"message": {"tool_calls": tool_call}}},
+                {"type": "tool-call-delta", "index": index, "delta": {"message": {"tool_calls": arguments}}},
+                {"type": "tool-call-end", "index": index},
+            ]
+        )
+    events.append(
+        {
+            "type": "message-end",
+            "delta": {"finish_reason": "TOOL_CALL", "usage": {"tokens": {"input_tokens": 12, "output_tokens": 8}}},
+        }
+    )
+
+    async with _cohere_sse_client(*events) as client:
+        provider = AnyLLM.create("cohere", api_key="test-api-key", httpx_client=client)
+        stream = await provider.acompletion(
+            model="command-a-03-2025",
+            messages=[{"role": "user", "content": "How is the weather in Paris and Madrid?"}],
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                        },
+                    },
+                }
+            ],
+        )
+        chunks = [chunk async for chunk in stream]
+
+    assert [chunk.choices[0].finish_reason for chunk in chunks] == [None] * (len(chunks) - 1) + ["tool_calls"]
+    completion = accumulate_chunks(chunks)
+    tool_calls = completion.choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert [tool_call.id for tool_call in tool_calls] == ["call-0", "call-1"]
+    assert [json.loads(tool_call.function.arguments) for tool_call in tool_calls if tool_call.type == "function"] == [
+        {"city": "Paris"},
+        {"city": "Madrid"},
+    ]
+    assert completion.usage is not None
+    assert completion.usage.total_tokens == 20
 
 
 def test_convert_completion_chunk_response_without_model_reports_unknown() -> None:
@@ -173,15 +273,13 @@ async def test_single_completion_n_is_not_sent_to_chat(n: int | None) -> None:
 async def test_single_completion_n_is_not_sent_to_chat_stream() -> None:
     provider = _mk_provider()
 
-    async def _stream() -> Any:
-        if False:
-            yield None
-
-    with patch.object(provider.client, "chat_stream", autospec=True, return_value=_stream()) as mock_chat_stream:
+    with patch.object(
+        provider.client, "chat_stream", autospec=True, return_value=_completed_cohere_stream()
+    ) as mock_chat_stream:
         result = await provider.acompletion(
             model="model-id", messages=[{"role": "user", "content": "Hello"}], n=1, stream=True
         )
-        assert [chunk async for chunk in result] == []
+        assert [chunk.choices[0].finish_reason async for chunk in result] == ["stop"]
 
     assert "n" not in mock_chat_stream.call_args.kwargs
 
@@ -580,11 +678,9 @@ async def test_strict_tools_sent_when_every_tool_is_strict() -> None:
 async def test_strict_tools_not_sent_for_non_strict_tools() -> None:
     provider = _mk_provider()
 
-    async def _stream() -> Any:
-        if False:
-            yield None
-
-    with patch.object(provider.client, "chat_stream", autospec=True, return_value=_stream()) as mock_chat_stream:
+    with patch.object(
+        provider.client, "chat_stream", autospec=True, return_value=_completed_cohere_stream()
+    ) as mock_chat_stream:
         result = await provider._acompletion(
             CompletionParams(
                 model_id="model-id",
@@ -593,7 +689,7 @@ async def test_strict_tools_not_sent_for_non_strict_tools() -> None:
                 stream=True,
             )
         )
-        assert [chunk async for chunk in result] == []
+        assert [chunk.choices[0].finish_reason async for chunk in result] == ["stop"]
 
     assert mock_chat_stream.call_args.kwargs["tools"] == [_function_tool("get_city")]
     assert "strict_tools" not in mock_chat_stream.call_args.kwargs
@@ -1452,3 +1548,270 @@ def test_streaming_message_end_maps_cached_tokens() -> None:
     assert result.usage is not None
     assert result.usage.prompt_tokens_details is not None
     assert result.usage.prompt_tokens_details.cached_tokens == 2048
+
+
+def test_streaming_tool_plan_is_reported_as_content() -> None:
+    """Streaming: the tool plan Cohere sends before a tool call is content, as in the non-streamed response."""
+    events = [
+        ToolPlanDeltaV2ChatStreamResponse.model_validate({"delta": {"message": {"tool_plan": "I will look up "}}}),
+        ToolPlanDeltaV2ChatStreamResponse.model_validate({"delta": {"message": {"tool_plan": "the weather."}}}),
+        ToolCallStartV2ChatStreamResponse.model_validate(
+            {
+                "index": 0,
+                "delta": {"message": {"tool_calls": {"id": "call_1", "function": {"name": "get_weather"}}}},
+            }
+        ),
+        ToolCallDeltaV2ChatStreamResponse.model_validate(
+            {"index": 0, "delta": {"message": {"tool_calls": {"function": {"arguments": '{"city": "Paris"}'}}}}}
+        ),
+        ToolCallEndV2ChatStreamResponse.model_validate({"index": 0}),
+        MessageEndV2ChatStreamResponse.model_validate({"delta": {"finish_reason": "TOOL_CALL"}}),
+    ]
+
+    completion = accumulate_chunks(
+        _create_openai_chunk_from_cohere_chunk(event, "command-a-03-2025") for event in events
+    )
+
+    message = completion.choices[0].message
+    assert message.content == "I will look up the weather."
+    assert message.tool_calls is not None
+    assert message.tool_calls[0].function.arguments == '{"city": "Paris"}'  # type: ignore[union-attr]
+    assert completion.choices[0].finish_reason == "tool_calls"
+
+
+def test_streaming_tool_plan_delta_without_text_carries_no_content() -> None:
+    result = _create_openai_chunk_from_cohere_chunk(ToolPlanDeltaV2ChatStreamResponse(), "command-a-03-2025")
+
+    assert result.choices[0].delta.content is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("openai_params", "cohere_params"),
+    [
+        ({"stop": "END"}, {"stop_sequences": ["END"]}),
+        ({"stop": ["a", "b"]}, {"stop_sequences": ["a", "b"]}),
+        ({"top_p": 0.5}, {"p": 0.5}),
+        ({"max_completion_tokens": 64}, {"max_tokens": 64}),
+        ({"max_tokens": 32, "max_completion_tokens": 64}, {"max_tokens": 64}),
+        ({"max_tokens": 32}, {"max_tokens": 32}),
+    ],
+)
+async def test_openai_style_params_are_renamed_for_chat(
+    openai_params: dict[str, Any], cohere_params: dict[str, Any]
+) -> None:
+    provider = _mk_provider()
+
+    with (
+        patch.object(provider.client, "chat", autospec=True) as mock_chat,
+        patch("any_llm.providers.cohere.cohere._convert_response", return_value=Mock()),
+    ):
+        await provider.acompletion(model="model-id", messages=[{"role": "user", "content": "Hello"}], **openai_params)
+
+    sent = mock_chat.call_args.kwargs
+    for name in ("stop", "top_p", "max_completion_tokens"):
+        assert name not in sent
+    for name, value in cohere_params.items():
+        assert sent[name] == value
+
+
+@pytest.mark.asyncio
+async def test_openai_style_params_are_renamed_for_chat_stream() -> None:
+    provider = _mk_provider()
+
+    with patch.object(
+        provider.client, "chat_stream", autospec=True, return_value=_completed_cohere_stream()
+    ) as mock_chat_stream:
+        result = await provider.acompletion(
+            model="model-id",
+            messages=[{"role": "user", "content": "Hello"}],
+            stop="END",
+            top_p=0.5,
+            max_completion_tokens=64,
+            stream=True,
+        )
+        assert [chunk.choices[0].finish_reason async for chunk in result] == ["stop"]
+
+    sent = mock_chat_stream.call_args.kwargs
+    for name in ("stop", "top_p", "max_completion_tokens"):
+        assert name not in sent
+    assert sent["stop_sequences"] == ["END"]
+    assert sent["p"] == 0.5
+    assert sent["max_tokens"] == 64
+
+
+@pytest.mark.asyncio
+async def test_aembedding_splits_inputs_over_cohere_limit() -> None:
+    pytest.importorskip("cohere")
+    from any_llm.providers.cohere.cohere import CohereProvider
+
+    async def fake_embed(**kwargs: Any) -> Any:
+        texts = kwargs["texts"]
+        if len(texts) > 96:
+            msg = f"total number of texts must be at most 96 - received {len(texts)}"
+            raise ValueError(msg)
+        return _mock_embed_by_type_response([[float(text)] for text in texts], input_tokens=len(texts))
+
+    with patch("any_llm.providers.cohere.cohere.cohere") as mock_cohere:
+        mock_client = Mock()
+        mock_cohere.AsyncClientV2.return_value = mock_client
+        mock_client.embed = AsyncMock(side_effect=fake_embed)
+
+        provider = CohereProvider(api_key="test-key")
+        result = await provider._aembedding("embed-v4.0", [str(i) for i in range(200)], input_type="search_query")
+
+    assert [len(call.kwargs["texts"]) for call in mock_client.embed.call_args_list] == [96, 96, 8]
+    assert all(call.kwargs["input_type"] == "search_query" for call in mock_client.embed.call_args_list)
+    assert [item.index for item in result.data] == list(range(200))
+    assert [item.embedding[0] for item in result.data] == [float(i) for i in range(200)]
+    assert result.usage.prompt_tokens == 200
+
+
+@pytest.mark.asyncio
+async def test_aembedding_sends_one_request_at_the_cohere_limit() -> None:
+    pytest.importorskip("cohere")
+    from any_llm.providers.cohere.cohere import CohereProvider
+
+    with patch("any_llm.providers.cohere.cohere.cohere") as mock_cohere:
+        mock_client = Mock()
+        mock_cohere.AsyncClientV2.return_value = mock_client
+        mock_client.embed = AsyncMock(return_value=_mock_embed_by_type_response([[0.5]], input_tokens=96))
+
+        provider = CohereProvider(api_key="test-key")
+        await provider._aembedding("embed-v4.0", [str(i) for i in range(96)], input_type="search_query")
+
+    assert mock_client.embed.call_count == 1
+    assert len(mock_client.embed.call_args.kwargs["texts"]) == 96
+
+
+@pytest.mark.asyncio
+async def test_aembedding_does_not_split_a_request_carrying_images() -> None:
+    pytest.importorskip("cohere")
+    from any_llm.providers.cohere.cohere import CohereProvider
+
+    with patch("any_llm.providers.cohere.cohere.cohere") as mock_cohere:
+        mock_client = Mock()
+        mock_cohere.AsyncClientV2.return_value = mock_client
+        mock_client.embed = AsyncMock(return_value=_mock_embed_by_type_response([[0.5]], input_tokens=0))
+
+        provider = CohereProvider(api_key="test-key")
+        # Cohere's own batching skips images too: one image per batch would embed it once per batch.
+        await provider._aembedding(
+            "embed-v4.0",
+            [str(i) for i in range(200)],
+            input_type="image",
+            images=["data:image/png;base64,AAAA"],
+        )
+
+    assert mock_client.embed.call_count == 1
+    assert len(mock_client.embed.call_args.kwargs["texts"]) == 200
+    assert mock_client.embed.call_args.kwargs["images"] == ["data:image/png;base64,AAAA"]
+
+
+@pytest.mark.asyncio
+async def test_aembedding_caps_batches_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("cohere")
+    from any_llm.providers.cohere import cohere as cohere_module
+    from any_llm.providers.cohere.cohere import CohereProvider
+
+    monkeypatch.setattr(cohere_module, "_MAX_CONCURRENT_EMBEDS", 2)
+    in_flight = 0
+    peak = 0
+
+    async def fake_embed(**kwargs: Any) -> Any:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return _mock_embed_by_type_response(
+            [[float(text)] for text in kwargs["texts"]], input_tokens=len(kwargs["texts"])
+        )
+
+    with patch("any_llm.providers.cohere.cohere.cohere") as mock_cohere:
+        mock_client = Mock()
+        mock_cohere.AsyncClientV2.return_value = mock_client
+        mock_client.embed = AsyncMock(side_effect=fake_embed)
+
+        provider = CohereProvider(api_key="test-key")
+        result = await provider._aembedding("embed-v4.0", [str(i) for i in range(480)], input_type="search_query")
+
+    assert mock_client.embed.call_count == 5
+    assert peak == 2
+    assert [item.embedding[0] for item in result.data] == [float(i) for i in range(480)]
+
+
+@pytest.mark.asyncio
+async def test_aembedding_batching_false_sends_one_request() -> None:
+    pytest.importorskip("cohere")
+    from any_llm.providers.cohere.cohere import CohereProvider
+
+    with patch("any_llm.providers.cohere.cohere.cohere") as mock_cohere:
+        mock_client = Mock()
+        mock_cohere.AsyncClientV2.return_value = mock_client
+        mock_client.embed = AsyncMock(return_value=_mock_embed_by_type_response([[0.5]], input_tokens=200))
+
+        provider = CohereProvider(api_key="test-key")
+        await provider._aembedding(
+            "embed-v4.0", [str(i) for i in range(200)], input_type="search_query", batching=False
+        )
+
+    assert mock_client.embed.call_count == 1
+    sent = mock_client.embed.call_args.kwargs
+    assert len(sent["texts"]) == 200
+    # `batching` is the v1 client's parameter, not the v2 endpoint's.
+    assert "batching" not in sent
+
+
+@pytest.mark.asyncio
+async def test_aembedding_sends_an_image_only_request_once() -> None:
+    pytest.importorskip("cohere")
+    from any_llm.providers.cohere.cohere import CohereProvider
+
+    with patch("any_llm.providers.cohere.cohere.cohere") as mock_cohere:
+        mock_client = Mock()
+        mock_cohere.AsyncClientV2.return_value = mock_client
+        mock_client.embed = AsyncMock(return_value=_mock_embed_by_type_response([[0.5]], input_tokens=0))
+
+        provider = CohereProvider(api_key="test-key")
+        await provider._aembedding(
+            "embed-v4.0", [], texts=None, input_type="image", images=["data:image/png;base64,AAAA"]
+        )
+
+    assert mock_client.embed.call_count == 1
+    sent = mock_client.embed.call_args.kwargs
+    assert sent["texts"] is None
+    assert sent["images"] == ["data:image/png;base64,AAAA"]
+
+
+@pytest.mark.asyncio
+async def test_aembedding_cancels_pending_batches_when_one_fails() -> None:
+    pytest.importorskip("cohere")
+    from any_llm.providers.cohere.cohere import CohereProvider
+
+    cancelled: list[str] = []
+
+    async def fake_embed(**kwargs: Any) -> Any:
+        first = kwargs["texts"][0]
+        if first == "0":
+            # Let the other batches start before failing, so there is something to cancel.
+            await asyncio.sleep(0.01)
+            msg = "upstream failed"
+            raise RuntimeError(msg)
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(first)
+            raise
+        return _mock_embed_by_type_response([[float(first)]])
+
+    with patch("any_llm.providers.cohere.cohere.cohere") as mock_cohere:
+        mock_client = Mock()
+        mock_cohere.AsyncClientV2.return_value = mock_client
+        mock_client.embed = AsyncMock(side_effect=fake_embed)
+
+        provider = CohereProvider(api_key="test-key")
+        with pytest.raises(RuntimeError, match="upstream failed"):
+            await provider._aembedding("embed-v4.0", [str(i) for i in range(200)], input_type="search_query")
+
+    assert cancelled == ["96", "192"]

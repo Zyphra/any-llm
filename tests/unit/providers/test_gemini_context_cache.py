@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.genai import errors, types
 
+from any_llm.exceptions import ProviderError
 from any_llm.providers.gemini import GeminiProvider, context_cache
 from any_llm.providers.gemini.context_cache import (
     EXPIRY_MARGIN_SECONDS,
@@ -592,6 +593,22 @@ def test_report_cache_write_caps_the_write_at_prompt_tokens_and_uses_the_1h_buck
     assert usage.prompt_tokens_details.cache_creation_token_details.ephemeral_1h_input_tokens == 100
 
 
+def test_report_cache_write_leaves_no_more_cached_audio_than_cached_tokens() -> None:
+    usage = CompletionUsage(
+        prompt_tokens=400,
+        completion_tokens=1,
+        total_tokens=401,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=250, audio_tokens=300, cached_audio_tokens=200),
+    )
+    cache_use = ContextCacheUse(request_kwargs={}, uncached_kwargs={}, cache_write_tokens=150, ttl_seconds=300)
+
+    report_cache_write(usage, cache_use)
+
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 100
+    assert usage.prompt_tokens_details.cached_audio_tokens == 100
+
+
 def test_report_cache_write_without_a_write_or_usage_changes_nothing() -> None:
     usage = CompletionUsage(prompt_tokens=10, completion_tokens=1, total_tokens=11)
 
@@ -728,7 +745,7 @@ async def test_streamed_request_on_a_gone_cache_is_resent_uncached() -> None:
 
 
 @pytest.mark.asyncio
-async def test_empty_stream_yields_no_chunks() -> None:
+async def test_empty_stream_raises_incomplete_response() -> None:
     client = _client()
     client.aio.models.generate_content_stream = AsyncMock(return_value=_aiter([]))
 
@@ -737,7 +754,8 @@ async def test_empty_stream_yields_no_chunks() -> None:
     )
 
     assert isinstance(stream, AsyncIterator)
-    assert [chunk async for chunk in stream] == []
+    with pytest.raises(ProviderError, match="stream ended before the provider sent a finish reason"):
+        await anext(stream)
 
 
 @pytest.mark.asyncio

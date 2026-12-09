@@ -12,6 +12,7 @@ from any_llm.any_llm import AnyLLM
 from any_llm.exceptions import MissingApiKeyError, UnsupportedParameterError
 from any_llm.logging import logger
 from any_llm.types.completion import ChatCompletion, ChatCompletionChunk, CompletionParams, CreateEmbeddingResponse
+from any_llm.utils.embedding import apply_encoding_format, pop_encoding_format
 
 MISSING_PACKAGES_ERROR = None
 try:
@@ -22,6 +23,7 @@ try:
         _convert_response,
         _create_openai_chunk_from_sagemaker_chunk,
         _create_openai_embedding_response_from_sagemaker,
+        _iter_sagemaker_stream_lines,
     )
 except ImportError as e:
     MISSING_PACKAGES_ERROR = e
@@ -50,6 +52,7 @@ class SagemakerProvider(AnyLLM):
     SUPPORTS_EMBEDDING = True
     SUPPORTS_LIST_MODELS = False
     SUPPORTS_RERANK = False
+    SUPPORTS_COMPLETION_RESPONSE_FORMAT = False
 
     # SageMaker serializes completion kwargs into the request body, so a per-request `timeout`
     # would be mis-sent as a payload field rather than honored.
@@ -158,6 +161,10 @@ class SagemakerProvider(AnyLLM):
             raise UnsupportedParameterError(param, "sagemaker")
 
         if params.stream:
+            # Without "stream" in the body the container answers with a single non-streaming completion.
+            completion_kwargs["stream"] = True
+            if params.stream_options is not None:
+                completion_kwargs["stream_options"] = params.stream_options
             response = self.client.invoke_endpoint_with_response_stream(
                 EndpointName=params.model_id,
                 Body=json.dumps(completion_kwargs),
@@ -167,7 +174,7 @@ class SagemakerProvider(AnyLLM):
             event_stream = response["Body"]
             return (
                 self._convert_completion_chunk_response(event, model=params.model_id)
-                for event in event_stream
+                for event in _iter_sagemaker_stream_lines(event_stream)
                 if _create_openai_chunk_from_sagemaker_chunk(event, model=params.model_id) is not None
             )
 
@@ -205,6 +212,7 @@ class SagemakerProvider(AnyLLM):
         **kwargs: Any,
     ) -> CreateEmbeddingResponse:
         """Create embeddings using AWS SageMaker."""
+        encoding_format = pop_encoding_format(kwargs, self.PROVIDER_NAME)
         input_texts = [inputs] if isinstance(inputs, str) else inputs
 
         embedding_data = []
@@ -241,4 +249,4 @@ class SagemakerProvider(AnyLLM):
             total_tokens += response_body.get("usage", {}).get("prompt_tokens", len(text.split()))
 
         response_data = {"embedding_data": embedding_data, "model": model, "total_tokens": total_tokens}
-        return self._convert_embedding_response(response_data)
+        return apply_encoding_format(self._convert_embedding_response(response_data), encoding_format)
