@@ -127,3 +127,15 @@ def test_api_base_overrides_the_endpoint() -> None:
 def test_missing_project_raises() -> None:
     with pytest.raises(MissingApiKeyError, match="GOOGLE_CLOUD_PROJECT"):
         VertexaimetaProvider()
+
+
+@pytest.mark.asyncio
+async def test_completion_is_refused_without_a_request() -> None:
+    requests: list[httpx.Request] = []
+    provider = _provider(requests, project_id="test-project")
+
+    with pytest.raises(NotImplementedError, match="doesn't support completion"):
+        await provider.acompletion("muse-ember-1.1", [{"role": "user", "content": "Hello"}])
+    await provider.client.close()
+
+    assert requests == []
