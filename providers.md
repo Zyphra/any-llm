@@ -72,6 +72,7 @@ A provider can be verified whether it ships as a code folder or as a single conf
 | [`verda`](https://docs.verda.com/inference/) | ✅ Verified | VERDA_API_KEY | VERDA_API_BASE | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | [`vertexai`](https://cloud.google.com/vertex-ai/docs) | 🤝 Community |  | VERTEXAI_API_BASE | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | [`vertexaianthropic`](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-claude) | 🤝 Community |  | VERTEXAI_ANTHROPIC_API_BASE | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| [`vertexaimeta`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/meta) | 🤝 Community |  | VERTEXAI_META_API_BASE | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | [`vllm`](https://docs.vllm.ai/) | 🤝 Community | VLLM_API_KEY | VLLM_API_BASE | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | [`voyage`](https://docs.voyageai.com/) | ✅ Verified | VOYAGE_API_KEY | VOYAGE_API_BASE | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | [`watsonx`](https://www.ibm.com/watsonx) | 🤝 Community | WATSONX_API_KEY | WATSONX_URL | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
