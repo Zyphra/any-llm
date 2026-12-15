@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from typing import TYPE_CHECKING, Any
 
 from openai import AsyncOpenAI
@@ -52,6 +53,7 @@ class VertexaimetaProvider(BaseOpenAIProvider):
     MISSING_PACKAGES_ERROR = MISSING_PACKAGES_ERROR
 
     _credentials: Credentials | None = None
+    _token_lock: threading.Lock
 
     @override
     def _verify_and_set_api_key(self, api_key: str | None = None) -> str | None:
@@ -63,6 +65,7 @@ class VertexaimetaProvider(BaseOpenAIProvider):
         region = kwargs.pop("region", None) or os.getenv("GOOGLE_CLOUD_LOCATION", "global")
         if not project_id:
             raise MissingApiKeyError(self.PROVIDER_NAME, "GOOGLE_CLOUD_PROJECT")
+        self._token_lock = threading.Lock()
         host = "aiplatform.googleapis.com" if region == "global" else f"{region}-aiplatform.googleapis.com"
         # A given api_key is a bearer token minted elsewhere; otherwise the SDK asks for a fresh ADC token per request.
         self.client = AsyncOpenAI(
@@ -72,11 +75,18 @@ class VertexaimetaProvider(BaseOpenAIProvider):
         )
 
     async def _access_token(self) -> str:
-        """Return the ADC access token, refreshing it in a worker thread once it is expired or about to expire."""
-        credentials = self._credentials
-        if credentials is None:
-            adc: tuple[Credentials, str | None] = await asyncio.to_thread(google.auth.default, scopes=_SCOPES)
-            credentials = self._credentials = adc[0]
-        if not credentials.valid:
-            await asyncio.to_thread(credentials.refresh, Request())
-        return str(credentials.token)
+        """Return the ADC access token, loading or refreshing it in a worker thread once it is expired or about to
+        expire."""
+        if (credentials := self._credentials) is not None and credentials.valid:
+            return str(credentials.token)
+        return await asyncio.to_thread(self._load_token)
+
+    def _load_token(self) -> str:
+        # A thread lock, not an asyncio one: the provider can serve several event loops (the sync API runs its own).
+        with self._token_lock:
+            if self._credentials is None:
+                adc: tuple[Credentials, str | None] = google.auth.default(scopes=_SCOPES)
+                self._credentials = adc[0]
+            if not self._credentials.valid:
+                self._credentials.refresh(Request())  # type: ignore[no-untyped-call]  # google-auth leaves refresh untyped
+            return str(self._credentials.token)

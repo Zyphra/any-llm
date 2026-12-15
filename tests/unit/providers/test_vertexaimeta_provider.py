@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -85,6 +87,25 @@ async def test_an_expired_token_is_refreshed_before_the_request() -> None:
     await provider.client.close()
 
     assert [r.headers["authorization"] for r in requests] == ["Bearer token-1", "Bearer token-2"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_load_and_refresh_the_token_once() -> None:
+    requests: list[httpx.Request] = []
+    credentials = _credentials(["token-1"])
+    provider = _provider(requests, project_id="test-project")
+
+    def slow_default(**_kwargs: object) -> tuple[Mock, None]:
+        time.sleep(0.05)
+        return credentials, None
+
+    with patch("google.auth.default", side_effect=slow_default) as default:
+        await asyncio.gather(*(provider.aresponses("muse-ember-1.1", "Hello") for _ in range(5)))
+    await provider.client.close()
+
+    default.assert_called_once()
+    credentials.refresh.assert_called_once()
+    assert [r.headers["authorization"] for r in requests] == ["Bearer token-1"] * 5
 
 
 @pytest.mark.asyncio
